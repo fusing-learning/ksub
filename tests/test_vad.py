@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ksub import config, vad
+from ksub import audio, config, vad
 
 from ksub.vad import (
     SAMPLE_RATE,
@@ -17,7 +17,6 @@ from ksub.vad import (
     pad_and_merge_spans,
     remap_concat_words,
     speech_spans_from_probs,
-    write_speech_wav,
 )
 
 WINDOW_S = WINDOW_SAMPLES / SAMPLE_RATE
@@ -145,11 +144,11 @@ def _write_silence_wav(path: Path, seconds: float, rate: int = 16000) -> None:
         wav.writeframes(b"\x00\x00" * n_frames)
 
 
-def test_write_speech_wav_concatenates_spans(tmp_path: Path):
+def test_write_spans_concatenates_spans(tmp_path: Path):
     src = tmp_path / "full.wav"
     dest = tmp_path / "speech.wav"
     _write_silence_wav(src, 2.0)
-    write_speech_wav(src, dest, [(0.5, 1.0), (1.5, 2.0)])
+    audio.write_spans(src, dest, [(0.5, 1.0), (1.5, 2.0)])
 
     with wave.open(str(dest), "rb") as wav:
         assert wav.getnchannels() == 1

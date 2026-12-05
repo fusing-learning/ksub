@@ -14,9 +14,10 @@ from ksub import config
 from ksub.gemini_asr import (
     GeminiAsrError,
     GeminiTranscriber,
+    _shift_words,
     adapt_gemini_interaction,
-    chunk_spans,
     parse_offset,
+    plan_chunks,
 )
 from ksub.types import validate_words
 
@@ -55,19 +56,83 @@ def test_adapt_gemini_interaction_without_annotations_is_empty():
     assert adapt_gemini_interaction(resp) == []
 
 
-def test_chunk_spans_groups_under_limit():
-    spans = [(0.0, 400.0), (500.0, 900.0), (1000.0, 1300.0)]
-    assert chunk_spans(spans, 900.0) == [
-        [(0.0, 400.0), (500.0, 900.0)],
-        [(1000.0, 1300.0)],
+def _tone_wav(path: Path, seconds: float, quiet: list[tuple[float, float]] = ()) -> None:
+    """A loud square wave with silent stretches at the given (start, end) seconds."""
+    rate = 16000
+    frames = bytearray()
+    for n in range(int(seconds * rate)):
+        t = n / rate
+        loud = not any(a <= t < b for a, b in quiet)
+        value = (8000 if (n // 20) % 2 else -8000) if loud else 0
+        frames += value.to_bytes(2, "little", signed=True)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(bytes(frames))
+
+
+def test_plan_chunks_short_audio_is_one_chunk(tmp_path: Path):
+    wav = tmp_path / "a.wav"
+    _tone_wav(wav, 5.0)
+    assert plan_chunks(wav, 10.0) == [(0.0, 5.0)]
+
+
+def test_plan_chunks_cuts_at_the_quiet_moment_before_the_limit(tmp_path: Path):
+    wav = tmp_path / "a.wav"
+    # Cut 1 is searched in 6–10 s, cut 2 in 13.1–17.1 s (10 s after cut 1).
+    _tone_wav(wav, 25.0, quiet=[(7.0, 7.4), (15.0, 15.4)])
+    chunks = plan_chunks(wav, 10.0, search_s=4.0)
+
+    assert len(chunks) == 3
+    assert 7.0 < chunks[1][0] < 7.4  # inside the first silent gap
+    assert 15.0 < chunks[2][0] < 15.4  # inside the second
+    assert chunks[-1][1] == 25.0
+    assert all(b - a <= 10.0 for a, b in chunks)
+    assert all(left[1] == right[0] for left, right in zip(chunks, chunks[1:]))
+
+
+def test_plan_chunks_exactly_at_the_limit_is_one_chunk(tmp_path: Path):
+    wav = tmp_path / "a.wav"
+    _tone_wav(wav, 10.0)
+    assert plan_chunks(wav, 10.0) == [(0.0, 10.0)]
+
+
+def test_plan_chunks_search_window_is_at_most_half_a_chunk(tmp_path: Path):
+    wav = tmp_path / "a.wav"
+    _tone_wav(wav, 25.0, quiet=[(1.0, 1.4)])  # quiet, but far too early to cut at
+    chunks = plan_chunks(wav, 10.0, search_s=60.0)
+    assert chunks[0][1] >= 5.0
+    assert all(b - a <= 10.0 for a, b in chunks)
+
+
+def test_plan_chunks_rejects_non_positive_limit(tmp_path: Path):
+    wav = tmp_path / "a.wav"
+    _tone_wav(wav, 1.0)
+    with pytest.raises(ValueError):
+        plan_chunks(wav, 0)
+
+
+def test_shift_words_keeps_words_inside_their_chunk():
+    words = [
+        {"word": "앞", "start": -0.5, "end": 0.5},  # starts before the chunk
+        {"word": "중", "start": 1.0, "end": 2.0},
+        {"word": "끝", "start": 4.5, "end": 6.0},  # runs past the chunk end
+        {"word": "밖", "start": 6.0, "end": 7.0},  # wholly past it: dropped
+    ]
+    assert _shift_words(words, 10.0, 15.0) == [
+        {"word": "앞", "start": 10.0, "end": 10.5},
+        {"word": "중", "start": 11.0, "end": 12.0},
+        {"word": "끝", "start": 14.5, "end": 15.0},
     ]
 
 
-def test_chunk_spans_splits_long_span():
-    chunks = chunk_spans([(10.0, 2510.0)], 1000.0)
-    assert chunks == [[(10.0, 1010.0)], [(1010.0, 2010.0)], [(2010.0, 2510.0)]]
-    for chunk in chunks:
-        assert sum(end - start for start, end in chunk) <= 1000.0
+def test_plan_chunks_without_silence_still_respects_the_limit(tmp_path: Path):
+    wav = tmp_path / "a.wav"
+    _tone_wav(wav, 25.0)
+    chunks = plan_chunks(wav, 10.0, search_s=4.0)
+    assert all(b - a <= 10.0 for a, b in chunks)
+    assert chunks[0][0] == 0.0 and chunks[-1][1] == 25.0
 
 
 class FakeFiles:
@@ -100,9 +165,10 @@ def _word_response(text, start, end, tokens=(100, 10)):
 
 
 def test_transcriber_chunks_remaps_and_reports_cost(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(config, "GEMINI_ASR_MAX_CHUNK_SECONDS", 3.0)
+    monkeypatch.setattr(config, "GEMINI_ASR_MAX_CHUNK_SECONDS", 10.0)
+    monkeypatch.setattr(config, "GEMINI_ASR_CUT_SEARCH_SECONDS", 4.0)
     wav = tmp_path / "audio.wav"
-    _silence_wav(wav, 20.0)
+    _tone_wav(wav, 16.0, quiet=[(8.0, 8.4)])
     files = FakeFiles()
     responses = iter([_word_response("하나", 0.5, 1.0), _word_response("둘", 0.5, 1.0)])
 
@@ -110,13 +176,13 @@ def test_transcriber_chunks_remaps_and_reports_cost(tmp_path: Path, monkeypatch)
         client=SimpleNamespace(files=files),
         create_interaction=lambda body: next(responses),
     )
-    result = transcriber.transcribe(wav, [(2.0, 4.0), (10.0, 12.0)], tmp_path)
+    result = transcriber.transcribe(wav, tmp_path)
 
-    # 4 s of speech under a 3 s limit → two chunks, each mapped back onto the original timeline.
-    assert result.words == [
-        {"word": "하나", "start": 2.5, "end": 3.0},
-        {"word": "둘", "start": 10.5, "end": 11.0},
-    ]
+    # 16 s under a 10 s limit → cut in the quiet gap at ~8.1 s; the second
+    # chunk's times are shifted back onto the original timeline.
+    assert result.words[0] == {"word": "하나", "start": 0.5, "end": 1.0}
+    assert result.words[1]["word"] == "둘"
+    assert result.words[1]["start"] == pytest.approx(8.6, abs=0.11)
     assert len(files.uploaded) == 2
     assert len(files.deleted) == 2
     assert not list(tmp_path.glob("audio_asr_chunk*.wav"))
@@ -138,7 +204,7 @@ def test_transcriber_retries_transient_failures(tmp_path: Path, capsys):
     transcriber = GeminiTranscriber(
         client=SimpleNamespace(files=FakeFiles()), create_interaction=flaky, sleep=sleeps.append
     )
-    result = transcriber.transcribe(wav, None, tmp_path)
+    result = transcriber.transcribe(wav, tmp_path)
 
     assert [w["word"] for w in result.words] == ["안녕"]
     assert len(attempts) == 3
@@ -159,7 +225,7 @@ def test_transcriber_fails_fast_on_permanent_error(tmp_path: Path, capsys):
         client=SimpleNamespace(files=FakeFiles()), create_interaction=forbidden, sleep=lambda s: None
     )
     with pytest.raises(SystemExit):
-        transcriber.transcribe(wav, None, tmp_path)
+        transcriber.transcribe(wav, tmp_path)
 
     assert len(attempts) == 1
     err = capsys.readouterr().err

@@ -1,4 +1,8 @@
-"""Local Whisper transcribers: mlx-whisper (Apple Silicon) and whisper.cpp."""
+"""Local Whisper transcribers: mlx-whisper (Apple Silicon) and whisper.cpp.
+
+Both run Silero VAD first (unless built with vad=False): Whisper invents text
+on music, applause and silence, so only detected speech reaches it.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +13,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ksub import config
+from ksub import audio, config
 from ksub.types import Transcript, Word
-from ksub.vad import SpeechSpan, flatten_clip_timestamps, remap_concat_words, write_speech_wav
+from ksub.vad import (
+    SpeechSpan,
+    collect_speech_spans,
+    flatten_clip_timestamps,
+    remap_concat_words,
+    vad_deps_available,
+)
 
 
 def mlx_installed() -> bool:
@@ -24,6 +34,28 @@ def mlx_installed() -> bool:
 
 def whisper_cli_installed() -> bool:
     return shutil.which("whisper-cli") is not None
+
+
+def speech_spans(wav: Path, *, vad: bool) -> list[SpeechSpan] | None:
+    """VAD speech spans for Whisper, or None to transcribe the full file."""
+    if not vad:
+        return None
+    if not vad_deps_available():
+        print(
+            "warning: VAD skipped — numpy/onnxruntime not installed "
+            "(pip install 'ksub[vad]'); transcribing the full audio",
+            file=sys.stderr,
+        )
+        return None
+
+    spans = collect_speech_spans(wav)
+    if not spans:
+        print("warning: VAD found no speech — transcribing the full audio", file=sys.stderr)
+        return None
+
+    speech_s = sum(end - start for start, end in spans)
+    print(f"VAD: {len(spans)} speech region(s), {speech_s:.1f}s kept")
+    return spans
 
 
 def adapt_mlx_segments(segments: list[dict]) -> list[Word]:
@@ -79,14 +111,16 @@ class MlxWhisper:
 
     name = "mlx-whisper"
 
+    def __init__(self, *, vad: bool = True):
+        self.vad = vad
+
     def check(self) -> None:
         if not mlx_installed():
             print("error: mlx-whisper not installed — pip install 'ksub[mlx]'", file=sys.stderr)
             raise SystemExit(1)
 
-    def transcribe(
-        self, wav: Path, spans: list[SpeechSpan] | None, scratch_dir: Path
-    ) -> Transcript:
+    def transcribe(self, wav: Path, scratch_dir: Path) -> Transcript:
+        spans = speech_spans(wav, vad=self.vad)
         import mlx.core as mx
         import mlx_whisper
 
@@ -138,21 +172,23 @@ class WhisperCpp:
 
     name = "whisper.cpp"
 
+    def __init__(self, *, vad: bool = True):
+        self.vad = vad
+
     def check(self) -> None:
         if not whisper_cli_installed():
             print("error: whisper-cli not found — brew install whisper-cpp", file=sys.stderr)
             raise SystemExit(1)
         resolve_whisper_cpp_model()
 
-    def transcribe(
-        self, wav: Path, spans: list[SpeechSpan] | None, scratch_dir: Path
-    ) -> Transcript:
+    def transcribe(self, wav: Path, scratch_dir: Path) -> Transcript:
+        spans = speech_spans(wav, vad=self.vad)
         model_path = resolve_whisper_cpp_model()
         asr_wav = wav
         speech_wav: Path | None = None
         if spans:
             speech_wav = scratch_dir / "audio_speech.wav"
-            write_speech_wav(wav, speech_wav, spans)
+            audio.write_spans(wav, speech_wav, spans)
             asr_wav = speech_wav
 
         output_prefix = scratch_dir / "transcript_raw"

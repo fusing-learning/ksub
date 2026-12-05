@@ -1,9 +1,10 @@
 """Stage: Transcribe audio to word-level timestamps.
 
-Every engine sits behind the Transcriber interface: it takes the full audio
-plus the VAD speech spans (or None for the whole file) and returns words on the
-original timeline. How an engine uses the spans (clip timestamps, concatenated
-audio, chunked uploads) and which scratch files it needs is its own business.
+Every engine sits behind the Transcriber interface: it takes the full audio and
+returns words on that audio's timeline. Everything else is the engine's own
+business: Whisper runs VAD first so music and silence never reach it (it
+invents text there); Gemini takes all the audio, because it skips non-speech
+itself and VAD drops speech that has background music under it.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from typing import Protocol
 
 from ksub.gemini_asr import GeminiTranscriber
 from ksub.types import Transcript, write_words
-from ksub.vad import SpeechSpan, collect_speech_spans, vad_deps_available
 from ksub.whisper import MlxWhisper, WhisperCpp, mlx_installed, whisper_cli_installed
 from ksub.workdir import Workdir
 
@@ -25,21 +25,28 @@ class Transcriber(Protocol):
     def check(self) -> None:
         """Exit with an actionable message if the engine can't run here."""
 
-    def transcribe(
-        self, wav: Path, spans: list[SpeechSpan] | None, scratch_dir: Path
-    ) -> Transcript:
-        """Transcribe wav. spans limits work to speech; times stay on wav's timeline."""
+    def transcribe(self, wav: Path, scratch_dir: Path) -> Transcript:
+        """Transcribe wav; scratch_dir is for temporary files the engine removes."""
 
 
-def select_transcriber(asr: str) -> Transcriber:
-    """'gemini' → cloud; 'local' → mlx-whisper if installed, else whisper.cpp."""
+def select_transcriber(asr: str, *, vad: bool = True) -> Transcriber:
+    """'gemini' → cloud; 'local' → mlx-whisper if installed, else whisper.cpp.
+
+    vad=False turns off Silero VAD before local Whisper; Gemini never uses it.
+    """
     if asr == "gemini":
+        if not vad:
+            print(
+                "warning: --no-vad only applies to --asr local; "
+                "Gemini always transcribes the full audio",
+                file=sys.stderr,
+            )
         return GeminiTranscriber()
     if asr == "local":
         if mlx_installed():
-            return MlxWhisper()
+            return MlxWhisper(vad=vad)
         if whisper_cli_installed():
-            return WhisperCpp()
+            return WhisperCpp(vad=vad)
         print(
             "error: no ASR engine available — install mlx-whisper (pip install ksub[mlx]) "
             "or whisper-cpp (brew install whisper-cpp)",
@@ -47,31 +54,6 @@ def select_transcriber(asr: str) -> Transcriber:
         )
         raise SystemExit(1)
     raise ValueError(f"unknown ASR engine: {asr}")
-
-
-def _resolve_speech_spans(wav_path: Path, *, vad: bool) -> list[SpeechSpan] | None:
-    """Return VAD speech spans, or None to transcribe the full file."""
-    if not vad:
-        return None
-    if not vad_deps_available():
-        print(
-            "warning: VAD skipped — numpy/onnxruntime not installed "
-            "(pip install 'ksub[vad]'); transcribing the full audio",
-            file=sys.stderr,
-        )
-        return None
-
-    spans = collect_speech_spans(wav_path)
-    if not spans:
-        print(
-            "warning: VAD found no speech — transcribing the full audio",
-            file=sys.stderr,
-        )
-        return None
-
-    speech_s = sum(end - start for start, end in spans)
-    print(f"VAD: {len(spans)} speech region(s), {speech_s:.1f}s kept")
-    return spans
 
 
 def run_transcribe(
@@ -82,12 +64,11 @@ def run_transcribe(
     transcriber: Transcriber | None = None,
 ) -> None:
     """Run the transcribe stage: audio.wav → words.json."""
-    transcriber = transcriber or select_transcriber(asr)
+    transcriber = transcriber or select_transcriber(asr, vad=vad)
     transcriber.check()
     wav = workdir.ensure_audio()
-    spans = _resolve_speech_spans(wav, vad=vad)
 
-    result = transcriber.transcribe(wav, spans, workdir.root)
+    result = transcriber.transcribe(wav, workdir.root)
     if result.cost_line:
         print(result.cost_line)
     write_words(workdir.words, result.words)

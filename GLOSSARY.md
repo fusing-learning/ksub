@@ -8,11 +8,13 @@ Domain terms used in ksub's code and docs.
 
 **Source video**: `source.mkv`, as downloaded. It is deleted after mux, and from then on the muxed video stands in for it.
 
-**Speech span**: a `(start, end)` stretch of audio that VAD judged to be speech, on the original audio timeline.
+**Speech span**: a `(start, end)` stretch of audio that VAD judged to be speech, on the original audio timeline. Only the local Whisper adapters use them.
+
+**ASR chunk**: one consecutive piece of the audio sent to Gemini in one request. Audio longer than `GEMINI_ASR_MAX_CHUNK_SECONDS` is cut at its quietest moment before the limit.
 
 **Word**: one ASR word with start/end seconds on the original timeline. `words.json` is a list of them, cleaned and validated on every write and read.
 
-**Transcriber**: an ASR engine behind one interface: `check()`, then `transcribe(wav, spans, scratch_dir) → Transcript`. Adapters: `GeminiTranscriber`, `MlxWhisper`, `WhisperCpp`. Each one decides how to use the speech spans (clip timestamps, concatenated audio, chunked uploads).
+**Transcriber**: an ASR engine behind one interface: `check()`, then `transcribe(wav, scratch_dir) → Transcript`. Adapters: `GeminiTranscriber` (sends the full audio in ASR chunks), `MlxWhisper` and `WhisperCpp` (both run VAD first and only transcribe speech spans; `vad=False` turns that off).
 
 **Transcript**: what a Transcriber returns: words, plus a cost line for paid engines.
 

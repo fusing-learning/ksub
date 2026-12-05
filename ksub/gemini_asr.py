@@ -8,13 +8,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import wave
 from collections.abc import Callable
 from pathlib import Path
 
-from ksub import config, gemini
+from ksub import audio, config, gemini
 from ksub.types import Transcript, Word
-from ksub.vad import SpeechSpan, remap_concat_words, write_speech_wav
 
 _FILE_ACTIVE_TIMEOUT_S = 120
 _REQUEST_TIMEOUT_S = 900
@@ -39,39 +37,42 @@ _FAILURE_HINTS = {
 }
 
 
-def wav_duration(path: Path) -> float:
-    with wave.open(str(path), "rb") as wav:
-        return wav.getnframes() / wav.getframerate()
-
-
-def chunk_spans(spans: list[SpeechSpan], max_s: float) -> list[list[SpeechSpan]]:
-    """Group spans into chunks whose total length is at most max_s.
+def plan_chunks(
+    wav_path: Path, max_s: float, *, search_s: float | None = None
+) -> list[tuple[float, float]]:
+    """Split the audio into consecutive (start, end) pieces of at most max_s seconds.
 
     The model truncates timestamped audio past its limit while still reporting
-    success, so every chunk must stay under it. A single span longer than
-    max_s is cut into max_s pieces.
+    success, so every piece must stay under it. Each cut goes at the quietest
+    moment in the last search_s seconds (at most half a piece) before the
+    limit, so it lands between words rather than through one.
     """
-    pieces: list[SpeechSpan] = []
-    for start, end in spans:
-        while end - start > max_s:
-            pieces.append((start, start + max_s))
-            start += max_s
-        if end > start:
-            pieces.append((start, end))
-
-    chunks: list[list[SpeechSpan]] = []
-    current: list[SpeechSpan] = []
-    total = 0.0
-    for start, end in pieces:
-        length = end - start
-        if current and total + length > max_s:
-            chunks.append(current)
-            current, total = [], 0.0
-        current.append((start, end))
-        total += length
-    if current:
-        chunks.append(current)
+    if max_s <= 0:
+        raise ValueError(f"chunk limit must be positive, got {max_s}")
+    if search_s is None:
+        search_s = config.GEMINI_ASR_CUT_SEARCH_SECONDS
+    search_s = min(search_s, max_s / 2)
+    total = audio.duration(wav_path)
+    chunks: list[tuple[float, float]] = []
+    start = 0.0
+    while total - start > max_s:
+        limit = start + max_s
+        cut = audio.quietest_point(wav_path, limit - search_s, limit)
+        chunks.append((start, cut))
+        start = cut
+    chunks.append((start, total))
     return chunks
+
+
+def _shift_words(words: list[Word], start: float, end: float) -> list[Word]:
+    """Move a chunk's word times onto the full audio's timeline, inside the chunk."""
+    shifted: list[Word] = []
+    for w in words:
+        w_start = min(max(w["start"] + start, start), end)
+        w_end = min(max(w["end"] + start, start), end)
+        if w_start < w_end:
+            shifted.append({"word": w["word"], "start": w_start, "end": w_end})
+    return shifted
 
 
 def parse_offset(value: object) -> float:
@@ -223,21 +224,19 @@ class GeminiTranscriber:
     def check(self) -> None:
         gemini.require("transcription", "pass --asr local to use local Whisper")
 
-    def transcribe(
-        self, wav: Path, spans: list[SpeechSpan] | None, scratch_dir: Path
-    ) -> Transcript:
-        spans = spans or [(0.0, wav_duration(wav))]
-        chunks = chunk_spans(spans, config.GEMINI_ASR_MAX_CHUNK_SECONDS)
+    def transcribe(self, wav: Path, scratch_dir: Path) -> Transcript:
+        # The full audio, not VAD speech: Gemini skips non-speech itself, and
+        # VAD drops speech that has background music under it.
+        chunks = plan_chunks(wav, config.GEMINI_ASR_MAX_CHUNK_SECONDS)
         client = self._client or gemini.client(api_version="v1beta")
 
         usage = gemini.Usage()
         words: list[Word] = []
-        for i, chunk in enumerate(chunks, start=1):
+        for i, (start, end) in enumerate(chunks, start=1):
             label = f"Gemini ASR chunk {i}/{len(chunks)}"
-            seconds = sum(end - start for start, end in chunk)
-            print(f"{label}: uploading {seconds / 60:.1f} min of audio")
+            print(f"{label}: uploading {(end - start) / 60:.1f} min of audio")
             chunk_wav = scratch_dir / f"audio_asr_chunk{i}.wav"
-            write_speech_wav(wav, chunk_wav, chunk)
+            audio.write_slice(wav, chunk_wav, start, end)
             try:
                 chunk_words = gemini.call_with_retry(
                     lambda: _transcribe_file(client, chunk_wav, usage, self._create_interaction),
@@ -250,7 +249,7 @@ class GeminiTranscriber:
                 chunk_wav.unlink(missing_ok=True)
             if not chunk_words:
                 print(f"warning: {label} returned no words", file=sys.stderr)
-            words.extend(remap_concat_words(chunk_words, chunk))
+            words.extend(_shift_words(chunk_words, start, end))
 
         if not words:
             print(

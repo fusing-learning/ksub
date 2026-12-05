@@ -81,13 +81,65 @@ def _write_srt(path: Path, cues: list[srt.Subtitle]) -> None:
         f.write(srt.compose(cues))
 
 
-def _ids_match(batch: list[CueInput], result: list[TranslationResult]) -> bool:
-    input_ids = {item["id"] for item in batch}
-    try:
-        output_ids = {item["id"] for item in result}
-    except (KeyError, TypeError):
-        return False
-    return input_ids == output_ids
+def _as_id(value: object) -> int | None:
+    """A cue ID as the int the batch uses: 3, 3.0, "3" and "-3" count; True, "³" do not."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip().removeprefix("-")
+        if text.isdecimal() and len(text) <= 18:
+            return int(value)
+    return None
+
+
+def _clean_result(
+    batch: list[CueInput], result: object
+) -> tuple[list[TranslationResult] | None, str | None]:
+    """result as one {"id": int, "translation": str} per input cue, or why it can't be.
+
+    Tolerates the shapes models drift into: IDs as strings or floats, and (from
+    Ollama's JSON mode, which favours objects) the array wrapped in an object,
+    or a lone item for a one-cue batch. Anything else is a problem to retry.
+    """
+    if isinstance(result, dict):
+        if "id" in result and "translation" in result:
+            result = [result]  # a lone item; wrong for a longer batch, caught below
+        else:
+            lists = [value for value in result.values() if isinstance(value, list)]
+            if len(lists) == 1:
+                result = lists[0]
+    if not isinstance(result, list):
+        return None, f"expected a JSON array, got {type(result).__name__}"
+
+    cleaned: list[TranslationResult] = []
+    for item in result:
+        if not isinstance(item, dict) or not isinstance(item.get("translation"), str):
+            return None, "item without a text translation"
+        cue_id = _as_id(item.get("id"))
+        if cue_id is None:
+            return None, f"invalid ID {item.get('id')!r}"
+        cleaned.append({"id": cue_id, "translation": item["translation"]})
+
+    ids = [item["id"] for item in cleaned]
+    wanted = {item["id"] for item in batch}
+    missing = sorted(wanted - set(ids))
+    extra = sorted(set(ids) - wanted)
+    if missing or extra:
+        parts = [f"missing IDs {missing}"] if missing else []
+        parts += [f"unexpected IDs {extra}"] if extra else []
+        return None, "ID mismatch (" + ", ".join(parts) + ")"
+    if len(ids) != len(set(ids)):
+        return None, "ID mismatch (duplicate IDs)"
+    return cleaned, None
+
+
+def _batch_label(batch: list[CueInput]) -> str:
+    first, last = batch[0]["id"], batch[-1]["id"]
+    return f"Translation cue {first}" if first == last else f"Translation cues {first}–{last}"
 
 
 def _call_engine_with_api_retry(
@@ -95,12 +147,11 @@ def _call_engine_with_api_retry(
     batch: list[CueInput],
     system_prompt: str,
     context: str,
-    batch_num: int,
 ) -> list[TranslationResult]:
     """Call the translation engine, retrying transient Gemini/Ollama outages."""
     return gemini.call_with_retry(
         lambda: _call_engine(session, batch, system_prompt, context),
-        label=f"Translation batch {batch_num}",
+        label=_batch_label(batch),
     )
 
 
@@ -259,67 +310,63 @@ def _translate_batch_with_retry(
     batch: list[CueInput],
     system_prompt: str,
     context: str,
-    batch_num: int,
 ) -> list[TranslationResult]:
-    last_result: list[TranslationResult] | None = None
-    last_json_error: json.JSONDecodeError | None = None
+    """Translate one batch, retrying bad output; if it stays bad, split the batch in half.
+
+    Models sometimes drop, merge or invent a cue in a long batch, or return
+    malformed JSON. Smaller batches usually come back clean, so after
+    MAX_RETRIES failures each half is translated separately (recursively),
+    down to single cues; only a single cue that keeps failing stops the run
+    (rather than quietly leaving it untranslated, which a systematic failure
+    would turn into a whole untranslated track).
+    """
+    label = _batch_label(batch)
+    bad_json, problem = False, "not attempted (MAX_RETRIES is 0)"
 
     for attempt in range(MAX_RETRIES):
+        bad_json = False
         try:
-            last_result = _call_engine_with_api_retry(
-                session, batch, system_prompt, context, batch_num
-            )
-            if _ids_match(batch, last_result):
-                return last_result
-            print(
-                f"Translation batch {batch_num}: ID mismatch, "
-                f"retrying ({attempt + 1}/{MAX_RETRIES})",
-                file=sys.stderr,
-            )
-        except json.JSONDecodeError as exc:
-            last_json_error = exc
-            print(
-                f"Translation batch {batch_num}: JSON parse error, "
-                f"retrying ({attempt + 1}/{MAX_RETRIES})",
-                file=sys.stderr,
-            )
+            raw = _call_engine_with_api_retry(session, batch, system_prompt, context)
+        except json.JSONDecodeError:
+            bad_json, problem = True, "JSON parse error"
+        else:
+            result, problem = _clean_result(batch, raw)
+            if result is not None:
+                return result
+        if attempt < MAX_RETRIES - 1:
+            print(f"{label}: {problem}, retrying ({attempt + 1}/{MAX_RETRIES})", file=sys.stderr)
 
-    if last_json_error is not None and last_result is None:
-        if len(batch) > 1:
-            mid = len(batch) // 2
-            print(
-                f"Translation batch {batch_num}: JSON parse failed, "
-                f"splitting into {len(batch[:mid])}+{len(batch[mid:])} cues",
-                file=sys.stderr,
-            )
-            left = _translate_batch_with_retry(
-                session, batch[:mid], system_prompt, context, batch_num
-            )
-            right_context = context
-            if left:
-                extra = "\n".join(item["translation"] for item in left)
-                right_context = f"{context}\n{extra}".strip() if context else extra
-            right = _translate_batch_with_retry(
-                session, batch[mid:], system_prompt, right_context, batch_num
-            )
-            return left + right
-
+    if len(batch) > 1:
+        mid = len(batch) // 2
         print(
-            f"error: translation JSON parse failed after {MAX_RETRIES} attempts",
+            f"{label}: {problem} after {MAX_RETRIES} attempts, "
+            f"splitting into {mid}+{len(batch) - mid} cues",
             file=sys.stderr,
         )
-        raise SystemExit(1)
+        left = _translate_batch_with_retry(session, batch[:mid], system_prompt, context)
+        right_context = _context_after(context, left)
+        right = _translate_batch_with_retry(session, batch[mid:], system_prompt, right_context)
+        return left + right
 
-    input_ids = sorted(item["id"] for item in batch)
-    try:
-        output_ids = sorted(item["id"] for item in last_result) if last_result else []
-    except Exception:
-        output_ids = []
-    print(
-        f"error: translation ID mismatch — input IDs: {input_ids}, returned: {output_ids}",
-        file=sys.stderr,
-    )
+    if bad_json:
+        print(
+            f"error: translation JSON parse failed after {MAX_RETRIES} attempts "
+            f"(cue {batch[0]['id']})",
+            file=sys.stderr,
+        )
+    else:
+        print(f"error: translation of cue {batch[0]['id']} failed: {problem}", file=sys.stderr)
     raise SystemExit(1)
+
+
+def _context_after(context: str, results: list[TranslationResult]) -> str:
+    """Context for the next batch: the last TRANSLATION_CONTEXT_LINES translated cues.
+
+    One line per cue (a two-line cue is joined with a space), so lines count cues.
+    """
+    lines = [line for line in context.split("\n") if line]
+    lines += [item["translation"].replace("\n", " ") for item in results]
+    return "\n".join(lines[-config.TRANSLATION_CONTEXT_LINES :])
 
 
 def translate_cues(
@@ -331,18 +378,13 @@ def translate_cues(
     _check_engine_prerequisites(session)
 
     all_results: list[TranslationResult] = []
-    context_lines: list[str] = []
+    context = ""
 
     for batch_start in range(0, len(cues), config.BATCH_SIZE):
         batch = cues[batch_start : batch_start + config.BATCH_SIZE]
-        batch_num = batch_start // config.BATCH_SIZE + 1
-        context = "\n".join(context_lines[-config.TRANSLATION_CONTEXT_LINES :])
-        result = _translate_batch_with_retry(
-            session, batch, system_prompt, context, batch_num
-        )
+        result = _translate_batch_with_retry(session, batch, system_prompt, context)
         all_results.extend(result)
-        for item in result:
-            context_lines.append(item["translation"])
+        context = _context_after(context, result)
 
     return all_results
 

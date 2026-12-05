@@ -28,6 +28,8 @@ GEMINI_ASR_LANGUAGE = "ko-KR"
 # The model silently truncates timestamped audio past 30 min (still reports
 # "completed"), so chunks stay well under that.
 GEMINI_ASR_MAX_CHUNK_SECONDS = 25 * 60
+# Longer audio is cut at the quietest moment in this many seconds before each limit.
+GEMINI_ASR_CUT_SEARCH_SECONDS = 60
 GEMINI_ASR_RATE_INPUT = 2.00  # USD/1M audio input tokens (estimate only)
 GEMINI_ASR_RATE_OUTPUT = 12.00  # USD/1M output tokens (estimate only)
 

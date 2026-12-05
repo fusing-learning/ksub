@@ -36,11 +36,11 @@ YouTube URL  (or local source.mkv)
 
 ### Stage 2: Transcribe
 
-- Runs **Silero VAD** first so applause, BGM, and silence never reach the decoder (pass `--no-vad` to skip)
 - Runs Korean speech recognition with **word-level timestamps**
 - Writes `words.json` (flat list of `{word, start, end}`)
-- By default sends the speech to Google's **gemini-3.5-transcribe** model (needs `GEMINI_API_KEY`; roughly $0.30 per hour of speech, and ksub prints an estimate after the stage). Audio is uploaded in chunks of at most 25 minutes because the model silently cuts timestamped audio off at 30 minutes
+- By default sends the audio to Google's **gemini-3.5-transcribe** model (needs `GEMINI_API_KEY`; roughly $0.25 per hour of audio, and ksub prints an estimate after the stage). Audio is uploaded in chunks of at most 25 minutes because the model silently cuts timestamped audio off at 30 minutes
 - `--asr local` runs **mlx-whisper** on Apple Silicon instead (downloads a ~3 GB model on first run), falling back to **whisper.cpp** if mlx-whisper is unavailable
+- With `--asr local`, **Silero VAD** runs first so applause, BGM, and silence never reach Whisper, which tends to invent text there (pass `--no-vad` to skip). Gemini gets the full audio instead: it handles non-speech itself, and VAD drops speech that has background music under it (in one 14-minute behind-the-scenes video, VAD cut three quarters of the dialogue)
 
 ### Stage 3: Segment
 
@@ -86,17 +86,16 @@ mkdir -p ~/.cache/whisper
 curl -L -o ~/.cache/whisper/ggml-large-v3.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin
 export WHISPER_CPP_MODEL=~/.cache/whisper/ggml-large-v3.bin
+pip install -e ".[vad]"   # Silero VAD before whisper.cpp (mlx users get it from [mlx])
 ```
 
 ## Install
 
 ```bash
-pip install -e ".[gemini,vad]"
+pip install -e ".[gemini]"
 ```
 
-`[vad]` pulls `numpy` and `onnxruntime` for Silero VAD; without them ksub warns and transcribes the full audio. Pass `--no-vad` to skip VAD entirely.
-
-To also have local Whisper available via `--asr local` (`[mlx]` includes the VAD deps):
+To also have local Whisper available via `--asr local` (`[mlx]` includes `numpy` and `onnxruntime` for Silero VAD; without them ksub warns and transcribes the full audio):
 
 ```bash
 pip install -e ".[gemini,mlx]"
@@ -122,13 +121,13 @@ Get a free key at [aistudio.google.com](https://aistudio.google.com).
 
 ## Local model files (disk usage)
 
-With the default Gemini transcription, ksub only needs the tiny VAD model. The Whisper model is used only by `--asr local` and is safe to delete; it is re-downloaded on the next `--asr local` run.
+With the default Gemini transcription, ksub needs no local model files. The Whisper model is used only by `--asr local` and is safe to delete; it is re-downloaded on the next `--asr local` run.
 
 | File | Size | Used by | Remove with |
 |------|------|---------|-------------|
 | `~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-mlx/` | ~2.9 GB | `--asr local` (mlx-whisper) | `rm -rf ~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-mlx` |
 | `~/.cache/whisper/ggml-large-v3.bin` (or `$WHISPER_CPP_MODEL`) | ~3 GB | `--asr local` whisper.cpp fallback, only if you installed it | `rm ~/.cache/whisper/ggml-large-v3.bin` |
-| `~/.cache/ksub/silero_vad.onnx` (or `$KSUB_VAD_MODEL`) | 2 MB | VAD, every run | Not worth removing; re-downloaded automatically |
+| `~/.cache/ksub/silero_vad.onnx` (or `$KSUB_VAD_MODEL`) | 2 MB | VAD before `--asr local` | Not worth removing; re-downloaded automatically |
 
 Other folders in `~/.cache/huggingface/hub/` (e.g. `whisper-large-v3-turbo`) are not used by ksub.
 
@@ -264,7 +263,7 @@ Other useful flags:
 | `--mp4` | Output `<basename>.mp4` instead of `<basename>.mkv` |
 | `--keep-source` | Keep `source.mkv` after mux (default: delete to save space) |
 | `--engine-translate gemini\|ollama` | Override translation engine |
-| `--no-vad` | Skip Silero VAD; transcribe the full audio including non-speech |
+| `--no-vad` | Skip Silero VAD before local Whisper; transcribe the full audio (Gemini never uses VAD) |
 | `--asr gemini\|local` | Speech recognition engine: Gemini cloud transcription (default) or local Whisper |
 
 Stages are **idempotent** — if output already exists, the stage is skipped unless `--force` is passed. Mux also re-runs when a subtitle file is newer than the muxed video, so editing an SRT or adding a language (`--langs zh,en` on a finished workdir) is picked up without `--force`.
@@ -313,6 +312,7 @@ Every stage skips work whose output already exists, so after fixing the cause ju
 | `GEMINI_API_KEY is not set` | Export the key (see above), or pass `--asr local` and `--langs ""` to avoid Gemini entirely. |
 | `Gemini ASR chunk N/M failed: ...` | The Gemini transcription request was rejected. Transient failures (429, 5xx, timeouts) are retried automatically with exponential backoff and jitter, up to `API_MAX_RETRIES` attempts (default 6, about 2 minutes of waiting); other errors fail at once. The line after it names the likely cause: 400/401 bad key, 403 key restrictions or billing, 404 model renamed (update `GEMINI_ASR_MODEL` in `ksub/config.py`), 429 quota. Or pass `--asr local`. |
 | `Gemini returned no word timestamps` | The API answered but without `word_info` annotations, most likely a response-format change. Fix the parser in `adapt_gemini_interaction()` (`ksub/gemini_asr.py`), or use `--asr local` meanwhile. |
+| `translation of cue N failed: ...` / `translation JSON parse failed` | The model kept returning unusable output even for that single cue (a batch that fails is first split in half, down to single cues). Re-run `--translate-only`; if it keeps failing on the same cue, edit that line in `<basename>.ko.srt` or switch engine with `--engine-translate`. |
 | `no ASR engine available` | Only with `--asr local`: install `pip install -e ".[mlx]"` (or whisper.cpp, see Prerequisites). |
 | `failed to fetch title` / `Download failed` mentioning "Sign in to confirm you're not a bot" | YouTube wants cookies. Let your terminal read Chrome's data (allow the macOS "access data from other apps" prompt, or enable it under System Settings → Privacy & Security → Full Disk Access; allow the Keychain "Chrome Safe Storage" prompt), or set `KSUB_COOKIES_BROWSER` to a browser that is signed in to YouTube. |
 | `failed to download Silero VAD model` | No network to GitHub. Set `KSUB_VAD_MODEL` to a local `silero_vad.onnx`, or pass `--no-vad`. |

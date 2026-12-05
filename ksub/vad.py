@@ -7,13 +7,12 @@ import importlib.util
 import os
 import sys
 import urllib.request
-import wave
 from pathlib import Path
 
-from ksub import config
+from ksub import audio, config
 from ksub.types import Word
 
-SAMPLE_RATE = 16000
+SAMPLE_RATE = audio.SAMPLE_RATE
 WINDOW_SAMPLES = 512  # Silero v5 at 16 kHz
 CONTEXT_SAMPLES = 64
 STATE_SHAPE = (2, 1, 128)
@@ -125,51 +124,8 @@ def read_wav_float32(path: Path) -> tuple[object, float]:
     """Load 16 kHz mono PCM16 WAV as float32 in [-1, 1]. Returns (array, duration_s)."""
     import numpy as np
 
-    with wave.open(str(path), "rb") as wav:
-        channels = wav.getnchannels()
-        rate = wav.getframerate()
-        width = wav.getsampwidth()
-        n_frames = wav.getnframes()
-        pcm = wav.readframes(n_frames)
-
-    if channels != 1 or rate != SAMPLE_RATE or width != 2:
-        raise ValueError(
-            f"{path} must be 16 kHz mono PCM16 (got {rate} Hz, {channels} ch, {width * 8}-bit)"
-        )
-
-    audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    duration = len(audio) / SAMPLE_RATE
-    return audio, duration
-
-
-def write_speech_wav(src: Path, dest: Path, spans: list[SpeechSpan]) -> None:
-    """Write only the speech spans from src into dest, concatenated."""
-    with wave.open(str(src), "rb") as wav:
-        channels = wav.getnchannels()
-        rate = wav.getframerate()
-        width = wav.getsampwidth()
-        n_frames = wav.getnframes()
-        pcm = wav.readframes(n_frames)
-
-    if channels != 1 or rate != SAMPLE_RATE or width != 2:
-        raise ValueError(
-            f"{src} must be 16 kHz mono PCM16 (got {rate} Hz, {channels} ch, {width * 8}-bit)"
-        )
-
-    frame_bytes = width
-    chunks: list[bytes] = []
-    for start, end in spans:
-        start_i = max(0, int(start * rate))
-        end_i = min(n_frames, int(end * rate))
-        if end_i > start_i:
-            chunks.append(pcm[start_i * frame_bytes : end_i * frame_bytes])
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(dest), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(width)
-        out.setframerate(rate)
-        out.writeframes(b"".join(chunks))
+    audio_f32 = np.frombuffer(audio.read_all(path), dtype="<i2").astype(np.float32) / 32768.0
+    return audio_f32, len(audio_f32) / SAMPLE_RATE
 
 
 def vad_deps_available() -> bool:
@@ -239,9 +195,9 @@ def collect_speech_spans(wav_path: Path) -> list[SpeechSpan]:
         )
         raise SystemExit(1) from None
 
-    audio, duration = read_wav_float32(wav_path)
+    samples, duration = read_wav_float32(wav_path)
     model_path = resolve_vad_model()
-    probs = _speech_probs(audio, model_path, onnxruntime, np)
+    probs = _speech_probs(samples, model_path, onnxruntime, np)
     window_s = WINDOW_SAMPLES / SAMPLE_RATE
     spans = speech_spans_from_probs(
         probs,

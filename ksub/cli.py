@@ -64,7 +64,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-vad",
         action="store_true",
-        help="Skip Silero VAD; transcribe the full audio including non-speech",
+        help="Skip Silero VAD before local Whisper (Gemini never uses VAD)",
     )
     parser.add_argument(
         "--asr",

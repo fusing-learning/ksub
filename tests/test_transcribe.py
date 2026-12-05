@@ -13,15 +13,14 @@ import pytest
 
 from ksub import transcribe
 from ksub.types import Transcript, WordValidationError, normalize_words, validate_words
-from ksub.whisper import MlxWhisper, WhisperCpp, adapt_mlx_segments, adapt_whisper_cpp_json
+from ksub.whisper import (
+    MlxWhisper,
+    WhisperCpp,
+    adapt_mlx_segments,
+    adapt_whisper_cpp_json,
+    speech_spans,
+)
 from ksub.workdir import Workdir
-
-
-@pytest.fixture(autouse=True)
-def _vad_deps_present():
-    """Run-transcribe tests mock VAD itself; don't depend on onnxruntime being installed."""
-    with patch("ksub.transcribe.vad_deps_available", return_value=True):
-        yield
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -118,8 +117,8 @@ class FakeTranscriber:
         if self.check_error:
             raise self.check_error
 
-    def transcribe(self, wav, spans, scratch_dir):
-        self.calls.append((wav, spans, scratch_dir))
+    def transcribe(self, wav, scratch_dir):
+        self.calls.append((wav, scratch_dir))
         return Transcript([dict(w) for w in self.words], self.cost_line)
 
 
@@ -129,48 +128,23 @@ def wd(tmp_path: Path) -> Workdir:
     return Workdir(tmp_path)
 
 
-def test_spans_reach_the_transcriber_and_words_are_written(wd: Workdir, capsys):
+def test_audio_reaches_the_transcriber_and_words_are_written(wd: Workdir, capsys):
     fake = FakeTranscriber([{"word": "안녕", "start": 1.0, "end": 1.5}], cost_line="Transcription: $0.01")
-    with patch("ksub.transcribe.collect_speech_spans", return_value=[(1.0, 2.0)]):
-        transcribe.run_transcribe(wd, vad=True, transcriber=fake)
+    transcribe.run_transcribe(wd, transcriber=fake)
 
-    assert fake.calls == [(wd.audio, [(1.0, 2.0)], wd.root)]
+    assert fake.calls == [(wd.audio, wd.root)]
     assert json.loads(wd.words.read_text(encoding="utf-8")) == fake.words
     assert "Transcription: $0.01" in capsys.readouterr().out
 
 
-def test_no_vad_transcribes_full_audio(wd: Workdir):
-    fake = FakeTranscriber([{"word": "안녕", "start": 0.0, "end": 0.5}])
-    with patch("ksub.transcribe.collect_speech_spans") as collect:
-        transcribe.run_transcribe(wd, vad=False, transcriber=fake)
-    collect.assert_not_called()
-    assert fake.calls[0][1] is None
-
-
-def test_empty_vad_falls_back_to_full_audio(wd: Workdir, capsys):
-    fake = FakeTranscriber([{"word": "안녕", "start": 0.0, "end": 0.5}])
-    with patch("ksub.transcribe.collect_speech_spans", return_value=[]):
-        transcribe.run_transcribe(wd, vad=True, transcriber=fake)
-    assert fake.calls[0][1] is None
-    assert "VAD found no speech" in capsys.readouterr().err
-
-
-def test_missing_vad_deps_falls_back(wd: Workdir, capsys):
-    fake = FakeTranscriber([{"word": "안녕", "start": 0.0, "end": 0.5}])
-    with patch("ksub.transcribe.vad_deps_available", return_value=False):
-        with patch("ksub.transcribe.collect_speech_spans") as collect:
-            transcribe.run_transcribe(wd, vad=True, transcriber=fake)
-    collect.assert_not_called()
-    assert fake.calls[0][1] is None
-    assert "VAD skipped" in capsys.readouterr().err
-
-
-def test_engine_checked_before_vad(wd: Workdir):
+def test_engine_checked_before_audio_is_touched(tmp_path: Path):
+    empty = Workdir(tmp_path)  # no audio, no video
     fake = FakeTranscriber([], check_error=SystemExit(1))
-    with patch("ksub.transcribe.collect_speech_spans") as collect:
+    with patch("ksub.workdir.subprocess.run") as ffmpeg:
         with pytest.raises(SystemExit):
-            transcribe.run_transcribe(wd, transcriber=fake)
-    collect.assert_not_called()
+            transcribe.run_transcribe(empty, transcriber=fake)
+    ffmpeg.assert_not_called()
+    assert fake.calls == []
 
 
 def test_hallucinations_are_dropped_before_words_json(wd: Workdir, capsys):
@@ -179,7 +153,7 @@ def test_hallucinations_are_dropped_before_words_json(wd: Workdir, capsys):
         {"word": "안녕", "start": 0.0, "end": 0.5},
         {"word": loop, "start": 1.0, "end": 2.0},
     ])
-    transcribe.run_transcribe(wd, vad=False, transcriber=fake)
+    transcribe.run_transcribe(wd, transcriber=fake)
     assert [w["word"] for w in json.loads(wd.words.read_text(encoding="utf-8"))] == ["안녕"]
     assert "removed repetitive hallucination" in capsys.readouterr().err
 
@@ -187,21 +161,61 @@ def test_hallucinations_are_dropped_before_words_json(wd: Workdir, capsys):
 def test_invalid_words_exit_without_writing(wd: Workdir, capsys):
     fake = FakeTranscriber([])
     with pytest.raises(SystemExit):
-        transcribe.run_transcribe(wd, vad=False, transcriber=fake)
+        transcribe.run_transcribe(wd, transcriber=fake)
     assert not wd.words.exists()
     assert "no entries" in capsys.readouterr().err
 
 
-def test_select_transcriber():
+def test_select_transcriber(capsys):
     assert transcribe.select_transcriber("gemini").name == "gemini"
     with patch("ksub.transcribe.mlx_installed", return_value=True):
-        assert transcribe.select_transcriber("local").name == "mlx-whisper"
+        mlx = transcribe.select_transcriber("local", vad=False)
+        assert mlx.name == "mlx-whisper" and mlx.vad is False
     with patch("ksub.transcribe.mlx_installed", return_value=False):
         with patch("ksub.transcribe.whisper_cli_installed", return_value=True):
-            assert transcribe.select_transcriber("local").name == "whisper.cpp"
+            cpp = transcribe.select_transcriber("local")
+            assert cpp.name == "whisper.cpp" and cpp.vad is True
         with patch("ksub.transcribe.whisper_cli_installed", return_value=False):
             with pytest.raises(SystemExit):
                 transcribe.select_transcriber("local")
+    assert "--no-vad" not in capsys.readouterr().err
+
+
+def test_no_vad_with_gemini_warns_it_has_no_effect(capsys):
+    assert transcribe.select_transcriber("gemini", vad=False).name == "gemini"
+    assert "--no-vad only applies to --asr local" in capsys.readouterr().err
+
+
+@pytest.fixture
+def vad_installed():
+    with patch("ksub.whisper.vad_deps_available", return_value=True):
+        yield
+
+
+def test_speech_spans_from_vad(tmp_path: Path, vad_installed, capsys):
+    with patch("ksub.whisper.collect_speech_spans", return_value=[(1.0, 2.0)]):
+        assert speech_spans(tmp_path / "a.wav", vad=True) == [(1.0, 2.0)]
+    assert "VAD: 1 speech region(s)" in capsys.readouterr().out
+
+
+def test_speech_spans_off(tmp_path: Path, vad_installed):
+    with patch("ksub.whisper.collect_speech_spans") as collect:
+        assert speech_spans(tmp_path / "a.wav", vad=False) is None
+    collect.assert_not_called()
+
+
+def test_speech_spans_empty_vad_falls_back_to_full_audio(tmp_path: Path, vad_installed, capsys):
+    with patch("ksub.whisper.collect_speech_spans", return_value=[]):
+        assert speech_spans(tmp_path / "a.wav", vad=True) is None
+    assert "VAD found no speech" in capsys.readouterr().err
+
+
+def test_speech_spans_missing_deps_falls_back(tmp_path: Path, capsys):
+    with patch("ksub.whisper.vad_deps_available", return_value=False):
+        with patch("ksub.whisper.collect_speech_spans") as collect:
+            assert speech_spans(tmp_path / "a.wav", vad=True) is None
+    collect.assert_not_called()
+    assert "VAD skipped" in capsys.readouterr().err
 
 
 def test_mlx_adapter_turns_spans_into_clip_timestamps(tmp_path: Path, monkeypatch):
@@ -214,12 +228,14 @@ def test_mlx_adapter_turns_spans_into_clip_timestamps(tmp_path: Path, monkeypatc
     monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_core))
     monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
 
-    MlxWhisper().transcribe(tmp_path / "a.wav", [(1.0, 2.0), (4.0, 5.0)], tmp_path)
+    with patch("ksub.whisper.vad_deps_available", return_value=True):
+        with patch("ksub.whisper.collect_speech_spans", return_value=[(1.0, 2.0), (4.0, 5.0)]):
+            MlxWhisper().transcribe(tmp_path / "a.wav", tmp_path)
     assert seen["clip_timestamps"] == [1.0, 2.0, 4.0, 5.0]
     assert seen["condition_on_previous_text"] is False
 
     seen.clear()
-    MlxWhisper().transcribe(tmp_path / "a.wav", None, tmp_path)
+    MlxWhisper(vad=False).transcribe(tmp_path / "a.wav", tmp_path)
     assert "clip_timestamps" not in seen
 
 
@@ -246,7 +262,8 @@ def test_whisper_cpp_adapter_maps_concatenated_speech_back(tmp_path: Path):
 
     with patch("ksub.whisper.resolve_whisper_cpp_model", return_value=tmp_path / "m.bin"):
         with patch("ksub.whisper.subprocess.run", side_effect=fake_cli):
-            result = WhisperCpp().transcribe(wav, spans, tmp_path)
+            with patch("ksub.whisper.speech_spans", return_value=spans):
+                result = WhisperCpp().transcribe(wav, tmp_path)
 
     assert result.words == [{"word": "안녕", "start": 20.5, "end": 21.0}]
     assert not (tmp_path / "audio_speech.wav").exists()
