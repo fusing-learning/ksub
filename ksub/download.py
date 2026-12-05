@@ -10,8 +10,7 @@ import sys
 from pathlib import Path
 
 from ksub import config
-from ksub.fs import extract_audio, file_nonempty
-from ksub.paths import audio_wav_path, source_video_path
+from ksub.workdir import Workdir
 
 
 def check_prerequisites() -> None:
@@ -138,47 +137,18 @@ def download_video(url: str, mkv_path: Path) -> None:
         raise SystemExit(1)
 
 
-def run_download(
-    workdir: Path,
-    url: str | None,
-    *,
-    force: bool = False,
-    skip_download: bool = False,
-) -> None:
-    """Run the download stage: source.mkv + audio.wav."""
+def run_download(workdir: Workdir, url: str, *, redownload: bool = False) -> None:
+    """Run the download stage: source.mkv + audio.wav.
+
+    Downloads only when the workdir has no video yet (or redownload is set);
+    after mux, the muxed output stands in for the deleted source.mkv.
+    """
     check_prerequisites()
-    workdir.mkdir(parents=True, exist_ok=True)
+    workdir.root.mkdir(parents=True, exist_ok=True)
 
-    mkv_path = source_video_path(workdir)
-    wav_path = audio_wav_path(workdir)
-
-    if skip_download:
-        if not file_nonempty(mkv_path):
-            print(f"error: expected {mkv_path} (use --skip-download only when MKV exists)", file=sys.stderr)
-            raise SystemExit(1)
+    if redownload or workdir.find_video() is None:
+        download_video(url, workdir.source_video)
+        workdir.extract_audio()
         return
 
-    mkv_exists = file_nonempty(mkv_path)
-    wav_exists = file_nonempty(wav_path)
-
-    if mkv_exists and wav_exists and not force:
-        return
-
-    if mkv_exists and not wav_exists:
-        extract_audio(mkv_path, wav_path)
-        return
-
-    if wav_exists and not mkv_exists:
-        if not url:
-            print("error: YouTube URL required to re-download missing source.mkv", file=sys.stderr)
-            raise SystemExit(1)
-        download_video(url, mkv_path)
-        extract_audio(mkv_path, wav_path)
-        return
-
-    if not url:
-        print("error: YouTube URL required for download", file=sys.stderr)
-        raise SystemExit(1)
-
-    download_video(url, mkv_path)
-    extract_audio(mkv_path, wav_path)
+    workdir.ensure_audio()

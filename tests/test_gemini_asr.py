@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import json
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from ksub import transcribe
-from ksub.gemini_asr import adapt_gemini_interaction, chunk_spans, parse_offset
+from ksub import config
+from ksub.gemini_asr import (
+    GeminiAsrError,
+    GeminiTranscriber,
+    adapt_gemini_interaction,
+    chunk_spans,
+    parse_offset,
+)
 from ksub.types import validate_words
-
-
-@pytest.fixture(autouse=True)
-def _vad_deps_present():
-    with patch("ksub.transcribe.vad_deps_available", return_value=True):
-        yield
 
 
 def _response(annotations):
@@ -69,25 +70,101 @@ def test_chunk_spans_splits_long_span():
         assert sum(end - start for start, end in chunk) <= 1000.0
 
 
-def test_run_transcribe_gemini_skips_local_engines(tmp_path: Path, capsys):
+class FakeFiles:
+    def __init__(self):
+        self.uploaded: list[str] = []
+        self.deleted: list[str] = []
+
+    def upload(self, file):
+        self.uploaded.append(file)
+        return SimpleNamespace(name=f"files/{len(self.uploaded)}", uri="u", mime_type="audio/wav", state="ACTIVE")
+
+    def delete(self, name):
+        self.deleted.append(name)
+
+
+def _silence_wav(path: Path, seconds: float) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * int(seconds * 16000))
+
+
+def _word_response(text, start, end, tokens=(100, 10)):
+    resp = _response([
+        {"type": "word_info", "text": text, "start_offset": f"{start}s", "end_offset": f"{end}s"}
+    ])
+    resp["usage"] = {"total_input_tokens": tokens[0], "total_output_tokens": tokens[1]}
+    return resp
+
+
+def test_transcriber_chunks_remaps_and_reports_cost(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(config, "GEMINI_ASR_MAX_CHUNK_SECONDS", 3.0)
     wav = tmp_path / "audio.wav"
-    wav.write_bytes(b"\x00" * 64)
+    _silence_wav(wav, 20.0)
+    files = FakeFiles()
+    responses = iter([_word_response("하나", 0.5, 1.0), _word_response("둘", 0.5, 1.0)])
 
-    words = [{"word": "안녕", "start": 1.0, "end": 1.5}]
-    spans = [(1.0, 2.0)]
-    usage = SimpleNamespace(input_tokens=100, output_tokens=50, cost_usd=lambda: 0.001)
-    with patch("ksub.transcribe.collect_speech_spans", return_value=spans):
-        with patch("ksub.transcribe.check_gemini_asr_prerequisites"):
-            with patch("ksub.transcribe.check_prerequisites") as local_check:
-                with patch(
-                    "ksub.transcribe.transcribe_gemini", return_value=(words, usage)
-                ) as gemini:
-                    transcribe.run_transcribe(tmp_path, force=True, vad=True, asr="gemini")
+    transcriber = GeminiTranscriber(
+        client=SimpleNamespace(files=files),
+        create_interaction=lambda body: next(responses),
+    )
+    result = transcriber.transcribe(wav, [(2.0, 4.0), (10.0, 12.0)], tmp_path)
 
-    local_check.assert_not_called()
-    gemini.assert_called_once_with(wav, tmp_path, speech_spans=spans)
-    assert json.loads((tmp_path / "words.json").read_text(encoding="utf-8")) == words
-    assert "est. $0.00" in capsys.readouterr().out
+    # 4 s of speech under a 3 s limit → two chunks, each mapped back onto the original timeline.
+    assert result.words == [
+        {"word": "하나", "start": 2.5, "end": 3.0},
+        {"word": "둘", "start": 10.5, "end": 11.0},
+    ]
+    assert len(files.uploaded) == 2
+    assert len(files.deleted) == 2
+    assert not list(tmp_path.glob("audio_asr_chunk*.wav"))
+    assert "200 input tokens" in result.cost_line
+
+
+def test_transcriber_retries_transient_failures(tmp_path: Path, capsys):
+    wav = tmp_path / "audio.wav"
+    _silence_wav(wav, 2.0)
+    attempts = []
+
+    def flaky(body):
+        attempts.append(body)
+        if len(attempts) < 3:
+            raise GeminiAsrError(503, "overloaded")
+        return _word_response("안녕", 0.1, 0.5)
+
+    sleeps: list[float] = []
+    transcriber = GeminiTranscriber(
+        client=SimpleNamespace(files=FakeFiles()), create_interaction=flaky, sleep=sleeps.append
+    )
+    result = transcriber.transcribe(wav, None, tmp_path)
+
+    assert [w["word"] for w in result.words] == ["안녕"]
+    assert len(attempts) == 3
+    assert len(sleeps) == 2
+    assert "transient API failure (HTTP 503)" in capsys.readouterr().err
+
+
+def test_transcriber_fails_fast_on_permanent_error(tmp_path: Path, capsys):
+    wav = tmp_path / "audio.wav"
+    _silence_wav(wav, 2.0)
+    attempts = []
+
+    def forbidden(body):
+        attempts.append(body)
+        raise GeminiAsrError(403, "permission denied")
+
+    transcriber = GeminiTranscriber(
+        client=SimpleNamespace(files=FakeFiles()), create_interaction=forbidden, sleep=lambda s: None
+    )
+    with pytest.raises(SystemExit):
+        transcriber.transcribe(wav, None, tmp_path)
+
+    assert len(attempts) == 1
+    err = capsys.readouterr().err
+    assert "HTTP 403: permission denied" in err
+    assert "--asr local" in err
 
 
 def test_http_error_surfaces_google_message(monkeypatch):

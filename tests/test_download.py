@@ -69,3 +69,46 @@ def test_env_selects_browser(monkeypatch):
     with patch("ksub.download.subprocess.run", return_value=_proc(0)) as run:
         download.run_ytdlp(["URL"])
     assert run.call_args.args[0][-2:] == ["--cookies-from-browser", "firefox"]
+
+
+def _workdir_with(tmp_path, *names):
+    from ksub.workdir import Workdir
+
+    wd = Workdir(tmp_path / "episode")
+    wd.root.mkdir()
+    for name in names:
+        (wd.root / name).write_text("x", encoding="utf-8")
+    return wd
+
+
+def test_run_download_reuses_muxed_video(tmp_path):
+    wd = _workdir_with(tmp_path, "episode.mkv")
+    with patch("ksub.download.check_prerequisites"):
+        with patch("ksub.download.download_video") as fetch:
+            with patch("ksub.workdir.subprocess.run") as ffmpeg:
+                download.run_download(wd, "URL")
+    fetch.assert_not_called()
+    assert ffmpeg.call_count == 1  # audio.wav extracted from episode.mkv
+
+
+def test_run_download_fetches_when_no_video(tmp_path):
+    wd = _workdir_with(tmp_path)
+
+    def fake_fetch(url, path):
+        path.write_text("video", encoding="utf-8")
+
+    with patch("ksub.download.check_prerequisites"):
+        with patch("ksub.download.download_video", side_effect=fake_fetch) as fetch:
+            with patch("ksub.workdir.subprocess.run"):
+                download.run_download(wd, "URL")
+    fetch.assert_called_once_with("URL", wd.source_video)
+
+
+def test_run_download_redownload_replaces_audio(tmp_path):
+    wd = _workdir_with(tmp_path, "source.mkv", "audio.wav")
+    with patch("ksub.download.check_prerequisites"):
+        with patch("ksub.download.download_video") as fetch:
+            with patch("ksub.workdir.subprocess.run") as ffmpeg:
+                download.run_download(wd, "URL", redownload=True)
+    fetch.assert_called_once()
+    assert ffmpeg.call_count == 1

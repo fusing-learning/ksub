@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import sys
-import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -13,23 +12,12 @@ from pathlib import Path
 
 import srt
 
-from ksub import config
-from ksub.fs import file_nonempty
-from ksub.paths import remove_legacy_srt, resolve_srt_path, srt_path
-from ksub.segment import (
-    extend_cue_for_reading_speed,
-    len_raw,
-    wrap_text_lines,
-)
+from ksub import config, gemini
+from ksub.workdir import Workdir
+from ksub.layout import Cue, fit_track
 from ksub.types import CueInput, TranslationResult, sanitize_cue_text
 
 MAX_RETRIES = 2
-
-
-@dataclass
-class TokenUsage:
-    input: int = 0
-    output: int = 0
 
 
 @dataclass
@@ -37,33 +25,22 @@ class TranslationSession:
     """Per-run translation state (client, token usage, cost summary)."""
 
     engine: str
-    token_usage: TokenUsage = field(default_factory=TokenUsage)
+    usage: gemini.Usage = field(default_factory=gemini.Usage)
     cost_line: str | None = None
     prerequisites_checked: bool = False
+    # Injected by tests; production uses the shared client from ksub.gemini.
     _gemini_client: object | None = field(default=None, repr=False)
 
     def gemini_client(self):
-        if self._gemini_client is None:
-            import os
-            from google import genai
-
-            api_key = os.environ.get("GEMINI_API_KEY")
-            if not api_key:
-                raise SystemExit("GEMINI_API_KEY is not set — required for translation.")
-            self._gemini_client = genai.Client(api_key=api_key)
-        return self._gemini_client
+        return self._gemini_client or gemini.client()
 
 
 def check_gemini_prerequisites() -> None:
-    """Verify google-genai is importable."""
-    try:
-        import google.genai  # noqa: F401
-    except ImportError:
-        print(
-            "error: google-genai not installed — pip install ksub[gemini]",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
+    """Verify google-genai is importable and GEMINI_API_KEY is set."""
+    gemini.require(
+        "translation",
+        'pass --engine-translate ollama, or --langs "" to skip translation',
+    )
 
 
 def check_ollama_prerequisites() -> None:
@@ -113,31 +90,6 @@ def _ids_match(batch: list[CueInput], result: list[TranslationResult]) -> bool:
     return input_ids == output_ids
 
 
-def _is_transient_api_error(exc: Exception) -> bool:
-    """Whether an API failure is likely temporary and worth retrying."""
-    try:
-        from google.genai import errors
-
-        if isinstance(exc, errors.APIError) and exc.code in (429, 500, 502, 503):
-            return True
-    except ImportError:
-        pass
-
-    if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 500, 502, 503):
-        return True
-
-    err_str = str(exc).lower()
-    return any(
-        marker in err_str
-        for marker in ("429", "500", "502", "503", "unavailable", "rate limit")
-    )
-
-
-def _api_retry_sleep(attempt: int) -> float:
-    delay = config.TRANSLATION_API_RETRY_BASE_SECONDS * (2**attempt)
-    return min(delay, config.TRANSLATION_API_RETRY_MAX_SECONDS)
-
-
 def _call_engine_with_api_retry(
     session: TranslationSession,
     batch: list[CueInput],
@@ -146,33 +98,10 @@ def _call_engine_with_api_retry(
     batch_num: int,
 ) -> list[TranslationResult]:
     """Call the translation engine, retrying transient Gemini/Ollama outages."""
-    last_error: Exception | None = None
-
-    for attempt in range(config.TRANSLATION_API_MAX_RETRIES):
-        try:
-            return _call_engine(session, batch, system_prompt, context)
-        except Exception as exc:
-            last_error = exc
-            if (
-                _is_transient_api_error(exc)
-                and attempt < config.TRANSLATION_API_MAX_RETRIES - 1
-            ):
-                delay = _api_retry_sleep(attempt)
-                code = getattr(exc, "code", None)
-                label = f"API {code}" if code is not None else "API error"
-                print(
-                    f"Translation batch {batch_num}: {label} transient failure, "
-                    f"retrying in {delay:.0f}s "
-                    f"({attempt + 1}/{config.TRANSLATION_API_MAX_RETRIES})",
-                    file=sys.stderr,
-                )
-                time.sleep(delay)
-                continue
-            raise
-
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError("translation API retry loop exited without result")
+    return gemini.call_with_retry(
+        lambda: _call_engine(session, batch, system_prompt, context),
+        label=f"Translation batch {batch_num}",
+    )
 
 
 def _gemini_response_diagnostics(resp: object) -> str:
@@ -262,10 +191,10 @@ def _call_gemini(
 
     usage = resp.usage_metadata
     if usage is not None:
-        session.token_usage.input += usage.prompt_token_count or 0
-        # Thinking tokens are billed at the output rate.
-        session.token_usage.output += (usage.candidates_token_count or 0) + (
-            getattr(usage, "thoughts_token_count", None) or 0
+        session.usage.add(
+            usage.prompt_token_count,
+            (usage.candidates_token_count or 0)
+            + (getattr(usage, "thoughts_token_count", None) or 0),
         )
 
     return _parse_gemini_json(resp)
@@ -332,7 +261,6 @@ def _translate_batch_with_retry(
     context: str,
     batch_num: int,
 ) -> list[TranslationResult]:
-    last_error: Exception | None = None
     last_result: list[TranslationResult] | None = None
     last_json_error: json.JSONDecodeError | None = None
 
@@ -355,10 +283,6 @@ def _translate_batch_with_retry(
                 f"retrying ({attempt + 1}/{MAX_RETRIES})",
                 file=sys.stderr,
             )
-            last_error = None
-        except Exception as exc:
-            last_error = exc
-            raise
 
     if last_json_error is not None and last_result is None:
         if len(batch) > 1:
@@ -395,8 +319,6 @@ def _translate_batch_with_retry(
         f"error: translation ID mismatch — input IDs: {input_ids}, returned: {output_ids}",
         file=sys.stderr,
     )
-    if last_error:
-        raise last_error
     raise SystemExit(1)
 
 
@@ -425,45 +347,18 @@ def translate_cues(
     return all_results
 
 
-def _rewrap_translation(
-    text: str,
-    lang: config.Lang,
-    start: float,
-    end: float,
-    next_start: float | None,
-) -> tuple[str, float, bool]:
-    lines = text.split("\n")
-    if len(lines) <= 2 and all(len_raw(line) <= lang.max_chars_per_line for line in lines):
-        wrapped = text
-    else:
-        flat = text.replace("\n", " ")
-        wrapped = wrap_text_lines(flat, lang.max_chars_per_line)
-        if wrapped.count("\n") > 1:
-            wrapped = "\n".join(wrapped.split("\n")[:2])
-
-    new_end, exceeds = extend_cue_for_reading_speed(
-        wrapped, start, end, next_start, lang.reading_speed
-    )
-    return wrapped, new_end, exceeds
-
-
 def _finalize_cost_line(session: TranslationSession) -> None:
     if session.engine == "ollama":
         session.cost_line = (
             f"Translation: local (Ollama/{config.OLLAMA_MODEL}), no API cost"
         )
-    elif session.token_usage.input or session.token_usage.output:
-        cost = (
-            session.token_usage.input * config.GEMINI_RATE_INPUT / 1_000_000
-            + session.token_usage.output * config.GEMINI_RATE_OUTPUT / 1_000_000
-        )
-        session.cost_line = (
-            f"Translation: {session.token_usage.input:,} input tokens, "
-            f"{session.token_usage.output:,} output tokens → est. ${cost:.2f} "
-            f"(rates in config; actual billing may differ)"
-        )
     else:
-        session.cost_line = "Translation: token usage unavailable"
+        session.cost_line = session.usage.summary(
+            "Translation",
+            rate_input=config.GEMINI_RATE_INPUT,
+            rate_output=config.GEMINI_RATE_OUTPUT,
+            model=config.GEMINI_MODEL,
+        )
 
 
 def translate_srt(
@@ -490,27 +385,21 @@ def translate_srt(
     translations = translate_cues(cue_dicts, lang.system_prompt, session)
     trans_map = {item["id"]: item["translation"] for item in translations}
 
-    speed_warnings: list[int] = []
-    for i, sub in enumerate(subtitles):
+    cues: list[Cue] = []
+    for sub in subtitles:
         translation = trans_map[sub.index]
         if translation.count("\n") > 1:
             print(
                 f"warning: cue {sub.index} translation has more than one line break",
                 file=sys.stderr,
             )
+        cues.append(Cue(sub.start.total_seconds(), sub.end.total_seconds(), translation))
 
-        start_sec = sub.start.total_seconds()
-        end_sec = sub.end.total_seconds()
-        next_start = subtitles[i + 1].start.total_seconds() if i + 1 < len(subtitles) else None
-
-        wrapped, new_end, exceeds = _rewrap_translation(
-            translation, lang, start_sec, end_sec, next_start
-        )
-        sub.content = wrapped
-        if new_end > end_sec:
-            sub.end = srt.timedelta(seconds=new_end)
-        if exceeds:
-            speed_warnings.append(sub.index)
+    too_fast = fit_track(cues, lang)
+    for sub, cue in zip(subtitles, cues):
+        sub.content = cue.text
+        sub.end = srt.timedelta(seconds=cue.end)
+    speed_warnings = [subtitles[i].index for i in too_fast]
 
     if speed_warnings:
         sample = ", ".join(str(n) for n in speed_warnings[:5])
@@ -525,33 +414,20 @@ def translate_srt(
 
 
 def run_translate(
-    workdir: Path,
+    workdir: Workdir,
     langs: list[str],
     *,
-    force: bool = False,
     engine: str | None = None,
 ) -> str | None:
-    """Run translation for each requested CLI lang code. Returns cost summary if any ran."""
-    effective_engine = engine or config.TRANSLATION_ENGINE
-    session = TranslationSession(engine=effective_engine)
-    ko_path = resolve_srt_path(workdir, "ko")
+    """Translate the source track into each lang. Returns a cost summary if any ran."""
+    if not langs:
+        return None
+    session = TranslationSession(engine=engine or config.TRANSLATION_ENGINE)
+    ko_path = workdir.require_srt(config.SOURCE_LANG)
 
-    if not file_nonempty(ko_path):
-        print(f"error: expected {ko_path}", file=sys.stderr)
-        raise SystemExit(1)
-
-    ran_any = False
     for cli_lang in langs:
-        out_path = srt_path(workdir, cli_lang)
-        if file_nonempty(out_path) and not force:
-            continue
+        translate_srt(str(ko_path), config.get_lang(cli_lang), str(workdir.srt(cli_lang)), session)
+        workdir.srt_written(cli_lang)
 
-        lang = config.get_lang(cli_lang)
-        translate_srt(str(ko_path), lang, str(out_path), session)
-        remove_legacy_srt(workdir, cli_lang)
-        ran_any = True
-
-    if ran_any:
-        _finalize_cost_line(session)
-        return session.cost_line
-    return None
+    _finalize_cost_line(session)
+    return session.cost_line

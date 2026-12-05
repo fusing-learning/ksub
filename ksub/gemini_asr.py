@@ -9,12 +9,11 @@ import time
 import urllib.error
 import urllib.request
 import wave
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 
-from ksub import config
-from ksub.translate import _api_retry_sleep, _is_transient_api_error
-from ksub.types import Word
+from ksub import config, gemini
+from ksub.types import Transcript, Word
 from ksub.vad import SpeechSpan, remap_concat_words, write_speech_wav
 
 _FILE_ACTIVE_TIMEOUT_S = 120
@@ -38,37 +37,6 @@ _FAILURE_HINTS = {
     404: "model not found; check GEMINI_ASR_MODEL in ksub/config.py against the current model list",
     429: "quota or rate limit exhausted; wait and re-run, or check billing/credits",
 }
-
-
-@dataclass
-class AsrUsage:
-    input_tokens: int = 0
-    output_tokens: int = 0
-
-    def cost_usd(self) -> float:
-        return (
-            self.input_tokens * config.GEMINI_ASR_RATE_INPUT / 1_000_000
-            + self.output_tokens * config.GEMINI_ASR_RATE_OUTPUT / 1_000_000
-        )
-
-
-def check_gemini_asr_prerequisites() -> None:
-    try:
-        import google.genai  # noqa: F401
-    except ImportError:
-        print(
-            "error: Gemini transcription needs google-genai — pip install 'ksub[gemini]'\n"
-            "  (or pass --asr local to use local Whisper)",
-            file=sys.stderr,
-        )
-        raise SystemExit(1) from None
-    if not os.environ.get("GEMINI_API_KEY"):
-        print(
-            "error: GEMINI_API_KEY is not set — required for Gemini transcription\n"
-            "  (or pass --asr local to use local Whisper)",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
 
 
 def wav_duration(path: Path) -> float:
@@ -176,11 +144,16 @@ def _wait_until_active(client, uploaded):
     return uploaded
 
 
-def _transcribe_file(client, wav_path: Path, usage: AsrUsage) -> list[Word]:
+def _transcribe_file(
+    client,
+    wav_path: Path,
+    usage: gemini.Usage,
+    create_interaction: Callable[[dict], dict] = _create_interaction,
+) -> list[Word]:
     uploaded = client.files.upload(file=str(wav_path))
     try:
         uploaded = _wait_until_active(client, uploaded)
-        response = _create_interaction({
+        response = create_interaction({
             "model": config.GEMINI_ASR_MODEL,
             "input": [
                 {
@@ -210,32 +183,12 @@ def _transcribe_file(client, wav_path: Path, usage: AsrUsage) -> list[Word]:
         raise RuntimeError(f"transcription ended with status {status}")
 
     response_usage = response.get("usage") or {}
-    usage.input_tokens += response_usage.get("total_input_tokens") or 0
-    usage.output_tokens += (response_usage.get("total_output_tokens") or 0) + (
-        response_usage.get("total_thought_tokens") or 0
+    usage.add(
+        response_usage.get("total_input_tokens"),
+        (response_usage.get("total_output_tokens") or 0)
+        + (response_usage.get("total_thought_tokens") or 0),
     )
     return adapt_gemini_interaction(response)
-
-
-def _transcribe_with_retry(client, wav_path: Path, usage: AsrUsage, label: str) -> list[Word]:
-    for attempt in range(config.TRANSLATION_API_MAX_RETRIES):
-        try:
-            return _transcribe_file(client, wav_path, usage)
-        except Exception as exc:
-            if (
-                _is_transient_api_error(exc)
-                and attempt < config.TRANSLATION_API_MAX_RETRIES - 1
-            ):
-                delay = _api_retry_sleep(attempt)
-                print(
-                    f"{label}: transient API failure ({exc}), retrying in {delay:.0f}s "
-                    f"({attempt + 1}/{config.TRANSLATION_API_MAX_RETRIES})",
-                    file=sys.stderr,
-                )
-                time.sleep(delay)
-                continue
-            raise
-    raise RuntimeError("transcription retry loop exited without result")
 
 
 def _fail(label: str, exc: Exception) -> SystemExit:
@@ -251,49 +204,69 @@ def _fail(label: str, exc: Exception) -> SystemExit:
     return SystemExit(1)
 
 
-def transcribe_gemini(
-    wav_path: Path,
-    workdir: Path,
-    *,
-    speech_spans: list[SpeechSpan] | None = None,
-) -> tuple[list[Word], AsrUsage]:
-    """Transcribe audio.wav with Gemini, chunked to stay under the timestamp limit."""
-    from google import genai
+class GeminiTranscriber:
+    """Gemini cloud transcription, chunked to stay under the timestamp limit."""
 
-    spans = speech_spans or [(0.0, wav_duration(wav_path))]
-    chunks = chunk_spans(spans, config.GEMINI_ASR_MAX_CHUNK_SECONDS)
-    client = genai.Client(
-        api_key=os.environ["GEMINI_API_KEY"],
-        http_options={"api_version": "v1beta"},
-    )
+    name = "gemini"
 
-    usage = AsrUsage()
-    words: list[Word] = []
-    for i, chunk in enumerate(chunks, start=1):
-        label = f"Gemini ASR chunk {i}/{len(chunks)}"
-        seconds = sum(end - start for start, end in chunk)
-        print(f"{label}: uploading {seconds / 60:.1f} min of audio")
-        chunk_wav = workdir / f"audio_asr_chunk{i}.wav"
-        write_speech_wav(wav_path, chunk_wav, chunk)
-        try:
-            chunk_words = _transcribe_with_retry(client, chunk_wav, usage, label)
-        except Exception as exc:
-            raise _fail(label, exc) from None
-        finally:
-            chunk_wav.unlink(missing_ok=True)
-        if not chunk_words:
-            print(f"warning: {label} returned no words", file=sys.stderr)
-        words.extend(remap_concat_words(chunk_words, chunk))
+    def __init__(
+        self,
+        *,
+        client=None,
+        create_interaction: Callable[[dict], dict] = _create_interaction,
+        sleep: Callable[[float], None] | None = None,
+    ):
+        self._client = client
+        self._create_interaction = create_interaction
+        self._sleep = sleep
 
-    if not words:
-        print(
-            "error: Gemini returned no word timestamps. If the transcript itself is not empty,\n"
-            "  the API response format probably changed: compare a raw response with\n"
-            "  adapt_gemini_interaction() in ksub/gemini_asr.py (word_info annotations under\n"
-            "  steps[].content[].annotations[]). Pass --asr local to use local Whisper meanwhile.",
-            file=sys.stderr,
+    def check(self) -> None:
+        gemini.require("transcription", "pass --asr local to use local Whisper")
+
+    def transcribe(
+        self, wav: Path, spans: list[SpeechSpan] | None, scratch_dir: Path
+    ) -> Transcript:
+        spans = spans or [(0.0, wav_duration(wav))]
+        chunks = chunk_spans(spans, config.GEMINI_ASR_MAX_CHUNK_SECONDS)
+        client = self._client or gemini.client(api_version="v1beta")
+
+        usage = gemini.Usage()
+        words: list[Word] = []
+        for i, chunk in enumerate(chunks, start=1):
+            label = f"Gemini ASR chunk {i}/{len(chunks)}"
+            seconds = sum(end - start for start, end in chunk)
+            print(f"{label}: uploading {seconds / 60:.1f} min of audio")
+            chunk_wav = scratch_dir / f"audio_asr_chunk{i}.wav"
+            write_speech_wav(wav, chunk_wav, chunk)
+            try:
+                chunk_words = gemini.call_with_retry(
+                    lambda: _transcribe_file(client, chunk_wav, usage, self._create_interaction),
+                    label=label,
+                    sleep=self._sleep,
+                )
+            except Exception as exc:
+                raise _fail(label, exc) from None
+            finally:
+                chunk_wav.unlink(missing_ok=True)
+            if not chunk_words:
+                print(f"warning: {label} returned no words", file=sys.stderr)
+            words.extend(remap_concat_words(chunk_words, chunk))
+
+        if not words:
+            print(
+                "error: Gemini returned no word timestamps. If the transcript itself is not empty,\n"
+                "  the API response format probably changed: compare a raw response with\n"
+                "  adapt_gemini_interaction() in ksub/gemini_asr.py (word_info annotations under\n"
+                "  steps[].content[].annotations[]). Pass --asr local to use local Whisper meanwhile.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+
+        words.sort(key=lambda w: w["start"])
+        cost_line = usage.summary(
+            "Transcription",
+            rate_input=config.GEMINI_ASR_RATE_INPUT,
+            rate_output=config.GEMINI_ASR_RATE_OUTPUT,
+            model=config.GEMINI_ASR_MODEL,
         )
-        raise SystemExit(1)
-
-    words.sort(key=lambda w: w["start"])
-    return words, usage
+        return Transcript(words, cost_line)

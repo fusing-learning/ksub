@@ -16,25 +16,11 @@ from ksub.translate import (
     TranslationSession,
     _call_engine_with_api_retry,
     _ids_match,
-    _is_transient_api_error,
     _loads_translation_json,
     _parse_gemini_json,
     translate_cues,
     translate_srt,
 )
-
-
-def test_is_transient_api_error_detects_gemini_server_error():
-    try:
-        from google.genai import errors
-    except ImportError:
-        pytest.skip("google-genai not installed")
-
-    exc = errors.ServerError(
-        503,
-        {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}},
-    )
-    assert _is_transient_api_error(exc)
 
 
 def test_call_engine_with_api_retry_recovers_from_transient_error():
@@ -63,7 +49,7 @@ def test_call_engine_with_api_retry_recovers_from_transient_error():
         return [{"id": 1, "translation": "你好"}]
 
     with patch("ksub.translate._call_engine", side_effect=fake_call):
-        with patch("ksub.translate.time.sleep"):
+        with patch("ksub.gemini.time.sleep"):
             result = _call_engine_with_api_retry(
                 session, batch, "prompt", "", batch_num=1
             )

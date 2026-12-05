@@ -237,7 +237,7 @@ After a full run, the workdir looks like this:
 
 VLC matches external subs when the basename matches: `Episode.mkv` + `Episode.zh.srt`. Soft subs are also embedded in the `.mkv` for track switching.
 
-`source.mkv` exists only until mux completes (deleted by default). Re-mux uses `<title>.mkv` as the video source.
+`source.mkv` exists only until mux completes (deleted by default). After that, `<title>.mkv` stands in for it: re-running the same URL doesn't download again, and re-mux uses `<title>.mkv` as the video source.
 
 ---
 
@@ -257,7 +257,7 @@ Other useful flags:
 | Flag | Effect |
 |------|--------|
 | `--force` | Re-run a stage even when output already exists |
-| `--skip-download` | Skip `yt-dlp`; use existing `source.mkv` in workdir |
+| `--skip-download` | Skip `yt-dlp`; use the video already in the workdir (`source.mkv`, or `<basename>.mkv` after mux) |
 | `--workdir <dir>` | Use an explicit work directory instead of auto-naming |
 | `--out <dir>` | Output directory (default: current directory) |
 | `--langs zh\|en\|en,zh\|""` | Target languages (`""` = skip translation) |
@@ -267,7 +267,7 @@ Other useful flags:
 | `--no-vad` | Skip Silero VAD; transcribe the full audio including non-speech |
 | `--asr gemini\|local` | Speech recognition engine: Gemini cloud transcription (default) or local Whisper |
 
-Stages are **idempotent** — if output already exists, the stage is skipped unless `--force` is passed.
+Stages are **idempotent** — if output already exists, the stage is skipped unless `--force` is passed. Mux also re-runs when a subtitle file is newer than the muxed video, so editing an SRT or adding a language (`--langs zh,en` on a finished workdir) is picked up without `--force`.
 
 ---
 
@@ -275,7 +275,7 @@ Stages are **idempotent** — if output already exists, the stage is skipped unl
 
 1. Run the full pipeline once.
 2. Open `<basename>.ko.srt` or `<basename>.zh.srt` in any text editor and fix lines.
-3. Re-mux to bake changes into the video:
+3. Re-mux to bake changes into the video (mux notices the edited SRT, no `--force` needed):
 
 ```bash
 ksub --mux-only --workdir <path/to/workdir> --out <output-dir>
@@ -311,7 +311,7 @@ Every stage skips work whose output already exists, so after fixing the cause ju
 | Error | Cause and fix |
 |-------|---------------|
 | `GEMINI_API_KEY is not set` | Export the key (see above), or pass `--asr local` and `--langs ""` to avoid Gemini entirely. |
-| `Gemini ASR chunk N/M failed: ...` | The Gemini transcription request was rejected after retries (transient 429/5xx errors are retried automatically). The line after it names the likely cause: 400/401 bad key, 403 key restrictions or billing, 404 model renamed (update `GEMINI_ASR_MODEL` in `ksub/config.py`), 429 quota. Or pass `--asr local`. |
+| `Gemini ASR chunk N/M failed: ...` | The Gemini transcription request was rejected. Transient failures (429, 5xx, timeouts) are retried automatically with exponential backoff and jitter, up to `API_MAX_RETRIES` attempts (default 6, about 2 minutes of waiting); other errors fail at once. The line after it names the likely cause: 400/401 bad key, 403 key restrictions or billing, 404 model renamed (update `GEMINI_ASR_MODEL` in `ksub/config.py`), 429 quota. Or pass `--asr local`. |
 | `Gemini returned no word timestamps` | The API answered but without `word_info` annotations, most likely a response-format change. Fix the parser in `adapt_gemini_interaction()` (`ksub/gemini_asr.py`), or use `--asr local` meanwhile. |
 | `no ASR engine available` | Only with `--asr local`: install `pip install -e ".[mlx]"` (or whisper.cpp, see Prerequisites). |
 | `failed to fetch title` / `Download failed` mentioning "Sign in to confirm you're not a bot" | YouTube wants cookies. Let your terminal read Chrome's data (allow the macOS "access data from other apps" prompt, or enable it under System Settings → Privacy & Security → Full Disk Access; allow the Keychain "Chrome Safe Storage" prompt), or set `KSUB_COOKIES_BROWSER` to a browser that is signed in to YouTube. |

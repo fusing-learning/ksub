@@ -8,13 +8,8 @@ from pathlib import Path
 import srt
 
 from ksub import config
-from ksub.segment import (
-    len_latin,
-    len_raw,
-    raw_cues_to_srt,
-    segment_words,
-    wrap_text_lines,
-)
+from ksub.layout import len_latin, len_raw, wrap_text_lines
+from ksub.segment import raw_cues_to_srt, segment_words
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -115,3 +110,26 @@ def test_srt_output_format():
     parsed = list(srt.parse(composed))
     assert len(parsed) == len(subtitles)
     assert parsed[0].index == 1
+
+def test_overlapping_words_never_produce_overlapping_cues():
+    # ASR can emit a word that starts inside the previous one.
+    words = [
+        {"word": "가나다라마바사.", "start": 0.0, "end": 1.2},
+        {"word": "아자", "start": 0.6, "end": 1.0},
+    ]
+    cues = segment_words(words)
+    for left, right in zip(cues, cues[1:]):
+        assert left.end + config.MIN_CUE_GAP <= right.start + 1e-9
+
+
+def test_segment_follows_source_lang_profile():
+    narrow = config.Lang(
+        cli="ko", max_chars_per_line=5, reading_speed=100.0,
+        ffmpeg_lang="kor", ffmpeg_title="ko",
+    )
+    words = [
+        {"word": "하나둘", "start": 0.0, "end": 0.5},
+        {"word": "셋넷", "start": 0.5, "end": 1.0},
+    ]
+    cues = segment_words(words, narrow)
+    assert all(len_raw(line) <= 5 for cue in cues for line in cue.text.split("\n"))

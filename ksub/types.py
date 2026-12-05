@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TypedDict
 
 from ksub import config
@@ -18,6 +22,15 @@ class Word(TypedDict):
     word: str
     start: float
     end: float
+
+
+@dataclass
+class Transcript:
+    """What a transcriber returns: words on the original audio timeline."""
+
+    words: list[Word]
+    # One-line cost summary for paid engines; None for local ones.
+    cost_line: str | None = None
 
 
 class CueInput(TypedDict):
@@ -126,3 +139,30 @@ def validate_words(words: list[Word]) -> None:
         word = w.get("word")
         if not isinstance(word, str) or not word.strip():
             raise WordValidationError(f"words.json entry {i} missing 'word' text")
+
+
+def _prepared(words: list[Word]) -> list[Word]:
+    """Normalize, drop stuck ASR loops (warning on stderr), and validate; exit on bad data."""
+    try:
+        normalize_words(words)
+        for warning in clean_whisper_hallucinations(words):
+            print(f"warning: {warning}", file=sys.stderr)
+        validate_words(words)
+    except WordValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    return words
+
+
+def write_words(path: Path, words: list[Word]) -> None:
+    """Clean and validate ASR words, then write words.json."""
+    _prepared(words)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(words, f, ensure_ascii=False, indent=2)
+
+
+def read_words(path: Path) -> list[Word]:
+    """Read words.json, re-cleaning it in case it was hand-edited or written by an older version."""
+    with open(path, encoding="utf-8") as f:
+        words: list[Word] = json.load(f)
+    return _prepared(words)

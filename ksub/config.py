@@ -76,10 +76,11 @@ REPETITIVE_HALLUCINATION_GAP_WARN_SECONDS = 3.0
 BATCH_SIZE = 80
 TRANSLATION_CONTEXT_LINES = 5
 
-# Gemini transient errors (503 high demand, 429 rate limit)
-TRANSLATION_API_MAX_RETRIES = 6
-TRANSLATION_API_RETRY_BASE_SECONDS = 5
-TRANSLATION_API_RETRY_MAX_SECONDS = 60
+# Retries for transient model-API failures (503 high demand, 429 rate limit,
+# timeouts) in Gemini transcription and Gemini/Ollama translation
+API_MAX_RETRIES = 6
+API_RETRY_BASE_SECONDS = 5
+API_RETRY_MAX_SECONDS = 60
 
 
 @dataclass(frozen=True)

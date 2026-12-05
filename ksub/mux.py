@@ -7,16 +7,7 @@ import sys
 from pathlib import Path
 
 from ksub import config
-from ksub.fs import file_nonempty
-from ksub.paths import (
-    SOURCE_VIDEO,
-    remove_legacy_srt,
-    remove_legacy_video,
-    resolve_srt_path,
-    resolve_video_input,
-    source_video_path,
-    video_output_path,
-)
+from ksub.workdir import Workdir
 
 
 def check_prerequisites() -> None:
@@ -41,24 +32,18 @@ def _subprocess_stderr(exc: subprocess.CalledProcessError) -> str:
 
 
 def run_mux(
-    workdir: Path,
+    workdir: Workdir,
     langs: list[str],
     *,
-    force: bool = False,
     mp4: bool = False,
     keep_source: bool = False,
-) -> Path | None:
+) -> Path:
     """Mux video with subtitle tracks; output <basename>.mkv beside matching .srt files."""
     check_prerequisites()
 
-    video_path = resolve_video_input(workdir)
-    ko_path = resolve_srt_path(workdir, "ko")
-
+    video_path = workdir.find_video()
     if video_path is None:
-        print(f"error: expected {SOURCE_VIDEO} or muxed video in {workdir}", file=sys.stderr)
-        raise SystemExit(1)
-    if not file_nonempty(ko_path):
-        print(f"error: expected {ko_path}", file=sys.stderr)
+        print(f"error: expected {workdir.source_video} or a muxed video in {workdir.root}", file=sys.stderr)
         raise SystemExit(1)
 
     for cli_lang in langs:
@@ -67,16 +52,14 @@ def run_mux(
         except ValueError:
             print(f"error: unsupported mux language: {cli_lang}", file=sys.stderr)
             raise SystemExit(1)
-        lang_srt = resolve_srt_path(workdir, cli_lang)
-        if not file_nonempty(lang_srt):
-            print(f"error: expected {lang_srt} for --langs {cli_lang}", file=sys.stderr)
-            raise SystemExit(1)
 
-    output_path = video_output_path(workdir, mp4=mp4)
+    track_langs = [config.SOURCE_LANG]
+    for cli_lang in config.MUX_TRACK_ORDER[1:]:
+        if cli_lang in langs:
+            track_langs.append(cli_lang)
+    track_paths = [workdir.require_srt(cli_lang) for cli_lang in track_langs]
 
-    if file_nonempty(output_path) and not force:
-        return None
-
+    output_path = workdir.output_video(mp4=mp4)
     actual_output_path = output_path
     replacing_existing_output = video_path == output_path
     if replacing_existing_output:
@@ -84,14 +67,9 @@ def run_mux(
         if actual_output_path.exists():
             actual_output_path.unlink()
 
-    track_langs = ["ko"]
-    for cli_lang in config.MUX_TRACK_ORDER[1:]:
-        if cli_lang in langs:
-            track_langs.append(cli_lang)
-
-    cmd = ["ffmpeg", "-i", str(video_path), "-i", str(ko_path)]
-    for cli_lang in track_langs[1:]:
-        cmd.extend(["-i", str(resolve_srt_path(workdir, cli_lang))])
+    cmd = ["ffmpeg", "-i", str(video_path)]
+    for track_path in track_paths:
+        cmd.extend(["-i", str(track_path)])
 
     cmd.extend(["-map", "0:v", "-map", "0:a"])
     for idx in range(len(track_langs)):
@@ -141,16 +119,5 @@ def run_mux(
             print(f"remuxed output kept at: {actual_output_path}", file=sys.stderr)
             raise
 
-    source_path = source_video_path(workdir)
-    if (
-        not keep_source
-        and source_path.is_file()
-        and video_path == source_path
-        and output_path != source_path
-    ):
-        source_path.unlink()
-
-    remove_legacy_video(workdir, mp4=mp4)
-    for cli_lang in config.MUX_TRACK_ORDER:
-        remove_legacy_srt(workdir, cli_lang)
+    workdir.mux_written(video_in=video_path, mp4=mp4, keep_source=keep_source)
     return output_path

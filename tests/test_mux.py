@@ -9,13 +9,14 @@ from unittest.mock import patch
 import pytest
 
 from ksub.mux import run_mux
+from ksub.workdir import Workdir
 
 
 def _touch(path: Path, text: str = "x") -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def test_force_remux_existing_output_uses_temp_file(tmp_path: Path):
+def test_remux_existing_output_uses_temp_file(tmp_path: Path):
     workdir = tmp_path / "episode"
     workdir.mkdir()
     output_path = workdir / "episode.mkv"
@@ -34,7 +35,7 @@ def test_force_remux_existing_output_uses_temp_file(tmp_path: Path):
 
     with patch("ksub.mux.check_prerequisites"):
         with patch("ksub.mux.subprocess.run", side_effect=fake_run):
-            result = run_mux(workdir, [], force=True)
+            result = run_mux(Workdir(workdir), [])
 
     assert result == output_path
     assert output_path.read_text(encoding="utf-8") == "new"
@@ -42,7 +43,7 @@ def test_force_remux_existing_output_uses_temp_file(tmp_path: Path):
     assert not seen_output.exists()
 
 
-def test_force_remux_keeps_temp_file_when_replace_fails(tmp_path: Path, capsys):
+def test_remux_keeps_temp_file_when_replace_fails(tmp_path: Path, capsys):
     workdir = tmp_path / "episode"
     workdir.mkdir()
     output_path = workdir / "episode.mkv"
@@ -62,7 +63,7 @@ def test_force_remux_keeps_temp_file_when_replace_fails(tmp_path: Path, capsys):
         with patch("ksub.mux.subprocess.run", side_effect=fake_run):
             with patch("pathlib.Path.replace", side_effect=OSError("replace failed")):
                 with pytest.raises(OSError):
-                    run_mux(workdir, [], force=True)
+                    run_mux(Workdir(workdir), [])
 
     captured = capsys.readouterr()
     assert output_path.read_text(encoding="utf-8") == "old"
@@ -87,7 +88,7 @@ def test_mux_prints_ffmpeg_stderr_on_failure(tmp_path: Path, capsys):
     with patch("ksub.mux.check_prerequisites"):
         with patch("ksub.mux.subprocess.run", side_effect=error):
             with pytest.raises(subprocess.CalledProcessError):
-                run_mux(workdir, [])
+                run_mux(Workdir(workdir), [])
 
     captured = capsys.readouterr()
     assert "ffmpeg mux failure" in captured.err
@@ -111,7 +112,7 @@ def test_mux_removes_legacy_srt_duplicates(tmp_path: Path):
 
     with patch("ksub.mux.check_prerequisites"):
         with patch("ksub.mux.subprocess.run", side_effect=fake_run):
-            result = run_mux(workdir, ["zh"], keep_source=True)
+            result = run_mux(Workdir(workdir), ["zh"], keep_source=True)
 
     assert result == workdir / "episode.mkv"
     assert (workdir / "episode.ko.srt").is_file()
@@ -120,3 +121,18 @@ def test_mux_removes_legacy_srt_duplicates(tmp_path: Path):
     assert not (workdir / "ko.srt").exists()
     assert not (workdir / "zh.srt").exists()
     assert not (workdir / "en.srt").exists()
+
+
+def test_mux_requires_each_requested_track(tmp_path: Path, capsys):
+    workdir = tmp_path / "episode"
+    workdir.mkdir()
+    _touch(workdir / "source.mkv")
+    _touch(workdir / "episode.ko.srt")
+
+    with patch("ksub.mux.check_prerequisites"):
+        with patch("ksub.mux.subprocess.run") as run:
+            with pytest.raises(SystemExit):
+                run_mux(Workdir(workdir), ["en"])
+
+    run.assert_not_called()
+    assert "episode.en.srt" in capsys.readouterr().err

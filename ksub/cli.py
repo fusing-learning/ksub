@@ -9,18 +9,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ksub import config, download, mux, segment, transcribe, translate
-from ksub.paths import resolve_srt_path, video_output_path
+from ksub.workdir import Workdir
 
 
 @dataclass
 class RunContext:
     args: argparse.Namespace
-    workdir: Path
+    workdir: Workdir
     langs: list[str]
-    force: bool
-    engine: str | None
-    vad: bool
-    asr: str = "gemini"
+
+    @property
+    def force(self) -> bool:
+        return self.args.force
 
 
 @dataclass
@@ -97,41 +97,21 @@ def _parse_langs(langs_arg: str) -> list[str]:
     return langs
 
 
-def _resolve_workdir(args: argparse.Namespace, out_dir: Path) -> Path:
-    if args.workdir:
-        return Path(args.workdir).resolve()
-
-    if args.url:
-        title = download.fetch_title(args.url)
-        sanitized = download.sanitize_title(title, args.url)
-        return (out_dir / sanitized).resolve()
-
-    print("error: --workdir required when URL is not provided", file=sys.stderr)
-    raise SystemExit(1)
-
-
-def _validate_url_requirement(args: argparse.Namespace, needs_download: bool) -> None:
-    if needs_download and not args.url and not args.skip_download:
-        print(
-            "error: YouTube URL required for download "
-            "(omit only with --skip-download or workdir-only stage flags)",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-
-
-def _resolve_context_workdir(args: argparse.Namespace, out_dir: Path) -> Path:
-    is_isolated = _isolated_stage(args) is not None
-
+def _resolve_workdir(args: argparse.Namespace, out_dir: Path) -> Workdir:
     if args.mux_only and not args.workdir:
         print("error: --mux-only requires --workdir", file=sys.stderr)
         raise SystemExit(1)
 
-    if is_isolated and args.workdir:
-        return Path(args.workdir).resolve()
+    if args.workdir:
+        return Workdir(Path(args.workdir).resolve())
 
-    _validate_url_requirement(args, needs_download=not args.skip_download)
-    return _resolve_workdir(args, out_dir)
+    if args.url:
+        title = download.fetch_title(args.url)
+        sanitized = download.sanitize_title(title, args.url)
+        return Workdir((out_dir / sanitized).resolve())
+
+    print("error: --workdir required when URL is not provided", file=sys.stderr)
+    raise SystemExit(1)
 
 
 def _isolated_stage(args: argparse.Namespace) -> str | None:
@@ -143,21 +123,17 @@ def _isolated_stage(args: argparse.Namespace) -> str | None:
 
 
 def _print_summary(
-    workdir: Path,
+    workdir: Workdir,
     *,
     muxed_path: Path | None = None,
     cost_line: str | None = None,
 ) -> None:
     print("Outputs:")
-    print(f"  workdir:  {workdir}")
+    print(f"  workdir:  {workdir.root}")
 
-    ko_path = resolve_srt_path(workdir, "ko")
-    if ko_path.is_file():
-        print(f"  {ko_path.name}:   {ko_path.resolve()}")
-
-    for cli_lang in config.TRANSLATION_LANGS:
-        path = resolve_srt_path(workdir, cli_lang)
-        if path.is_file():
+    for cli_lang in config.LANGS:
+        path = workdir.find_srt(cli_lang)
+        if path is not None:
             print(f"  {path.name}:   {path.resolve()}")
 
     if muxed_path and muxed_path.is_file():
@@ -172,90 +148,77 @@ def _print_summary(
     )
 
 
-def _run_download(ctx: RunContext) -> RunResult:
-    _validate_url_requirement(ctx.args, needs_download=True)
-    download.run_download(
-        ctx.workdir,
-        ctx.args.url,
-        force=ctx.force,
-        skip_download=ctx.args.skip_download,
-    )
+# Each stage runs only when its output is missing (or --force); the Workdir
+# says which. Stage modules themselves always do the work they are asked to.
+
+
+def _download(ctx: RunContext) -> RunResult:
+    if ctx.args.skip_download:
+        return RunResult()
+    if not ctx.force and ctx.workdir.downloaded():
+        return RunResult()
+    if not ctx.args.url:
+        print(
+            f"error: YouTube URL required to download into {ctx.workdir.root} "
+            "(or pass --skip-download to use a video already there)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    download.run_download(ctx.workdir, ctx.args.url, redownload=ctx.force)
     return RunResult()
 
 
-def _run_transcribe(ctx: RunContext) -> RunResult:
-    transcribe.run_transcribe(
-        ctx.workdir, force=ctx.force, vad=ctx.vad, asr=ctx.asr
-    )
+def _transcribe(ctx: RunContext) -> RunResult:
+    if ctx.force or not ctx.workdir.transcribed():
+        transcribe.run_transcribe(ctx.workdir, vad=not ctx.args.no_vad, asr=ctx.args.asr)
     return RunResult()
 
 
-def _run_segment(ctx: RunContext) -> RunResult:
-    segment.run_segment(ctx.workdir, force=ctx.force)
+def _segment(ctx: RunContext) -> RunResult:
+    if ctx.force or not ctx.workdir.segmented():
+        segment.run_segment(ctx.workdir)
     return RunResult()
 
 
-def _run_translate(ctx: RunContext) -> RunResult:
-    if not ctx.langs:
+def _translate(ctx: RunContext) -> RunResult:
+    pending = [
+        lang for lang in ctx.langs if ctx.force or not ctx.workdir.translated(lang)
+    ]
+    if not pending:
         return RunResult()
     cost_line = translate.run_translate(
-        ctx.workdir,
-        ctx.langs,
-        force=ctx.force,
-        engine=ctx.engine,
+        ctx.workdir, pending, engine=ctx.args.engine_translate
     )
     return RunResult(cost_line=cost_line)
 
 
-def _resolve_muxed_path(ctx: RunContext) -> Path:
-    muxed_path = mux.run_mux(
-        ctx.workdir,
-        ctx.langs,
-        force=ctx.force,
-        mp4=ctx.args.mp4,
-        keep_source=ctx.args.keep_source,
-    )
-    if muxed_path is None:
-        return video_output_path(ctx.workdir, mp4=ctx.args.mp4)
-    return muxed_path
-
-
-def _run_mux(ctx: RunContext) -> RunResult:
-    return RunResult(muxed_path=_resolve_muxed_path(ctx))
+def _mux(ctx: RunContext) -> RunResult:
+    mp4 = ctx.args.mp4
+    if ctx.force or not ctx.workdir.muxed(ctx.langs, mp4=mp4):
+        mux.run_mux(ctx.workdir, ctx.langs, mp4=mp4, keep_source=ctx.args.keep_source)
+    return RunResult(muxed_path=ctx.workdir.output_video(mp4=mp4))
 
 
 def _run_full_pipeline(ctx: RunContext) -> RunResult:
-    download.run_download(
-        ctx.workdir,
-        ctx.args.url,
-        force=ctx.force,
-        skip_download=ctx.args.skip_download,
-    )
-    transcribe.run_transcribe(
-        ctx.workdir, force=ctx.force, vad=ctx.vad, asr=ctx.asr
-    )
-    segment.run_segment(ctx.workdir, force=ctx.force)
-
-    cost_line = None
-    if ctx.langs:
-        cost_line = translate.run_translate(
-            ctx.workdir,
-            ctx.langs,
-            force=ctx.force,
-            engine=ctx.engine,
+    stages = [_download, _transcribe, _segment, _translate]
+    if not ctx.args.no_mux:
+        stages.append(_mux)
+    result = RunResult()
+    for stage in stages:
+        step = stage(ctx)
+        result = RunResult(
+            muxed_path=step.muxed_path or result.muxed_path,
+            cost_line=step.cost_line or result.cost_line,
         )
-
-    muxed_path = _resolve_muxed_path(ctx) if not ctx.args.no_mux else None
-
-    return RunResult(muxed_path=muxed_path, cost_line=cost_line)
+    return result
 
 
 ISOLATED_STAGES: dict[str, Callable[[RunContext], RunResult]] = {
-    "download_only": _run_download,
-    "transcribe_only": _run_transcribe,
-    "segment_only": _run_segment,
-    "translate_only": _run_translate,
-    "mux_only": _run_mux,
+    "download_only": _download,
+    "transcribe_only": _transcribe,
+    "segment_only": _segment,
+    "translate_only": _translate,
+    "mux_only": _mux,
 }
 
 
@@ -265,17 +228,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Output directory: {out_dir}")
 
     requested_langs = _parse_langs(args.langs)
-    workdir = _resolve_context_workdir(args, out_dir)
-
-    ctx = RunContext(
-        args=args,
-        workdir=workdir,
-        langs=requested_langs,
-        force=args.force,
-        engine=args.engine_translate,
-        vad=not args.no_vad,
-        asr=args.asr,
-    )
+    workdir = _resolve_workdir(args, out_dir)
+    ctx = RunContext(args=args, workdir=workdir, langs=requested_langs)
 
     stage = _isolated_stage(args)
     if stage is not None:
