@@ -120,6 +120,18 @@ export GEMINI_API_KEY="your-key-here"
 
 Get a free key at [aistudio.google.com](https://aistudio.google.com).
 
+## Local model files (disk usage)
+
+With the default Gemini transcription, ksub only needs the tiny VAD model. The Whisper model is used only by `--asr local` and is safe to delete; it is re-downloaded on the next `--asr local` run.
+
+| File | Size | Used by | Remove with |
+|------|------|---------|-------------|
+| `~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-mlx/` | ~2.9 GB | `--asr local` (mlx-whisper) | `rm -rf ~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-mlx` |
+| `~/.cache/whisper/ggml-large-v3.bin` (or `$WHISPER_CPP_MODEL`) | ~3 GB | `--asr local` whisper.cpp fallback, only if you installed it | `rm ~/.cache/whisper/ggml-large-v3.bin` |
+| `~/.cache/ksub/silero_vad.onnx` (or `$KSUB_VAD_MODEL`) | 2 MB | VAD, every run | Not worth removing; re-downloaded automatically |
+
+Other folders in `~/.cache/huggingface/hub/` (e.g. `whisper-large-v3-turbo`) are not used by ksub.
+
 ---
 
 ## Usage: YouTube URL
