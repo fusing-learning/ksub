@@ -106,7 +106,7 @@ def test_run_transcribe_passes_vad_clips_to_mlx(tmp_path: Path):
     with patch("ksub.transcribe.collect_speech_spans", return_value=[(1.0, 2.0), (4.0, 5.0)]):
         with patch("ksub.transcribe.check_prerequisites", return_value="mlx"):
             with patch("ksub.transcribe._transcribe_mlx", return_value=words) as mlx:
-                transcribe.run_transcribe(tmp_path, force=True, vad=True)
+                transcribe.run_transcribe(tmp_path, force=True, vad=True, asr="local")
 
     mlx.assert_called_once_with(wav, clip_timestamps=[1.0, 2.0, 4.0, 5.0])
     dumped = json.loads((tmp_path / "words.json").read_text(encoding="utf-8"))
@@ -121,7 +121,7 @@ def test_run_transcribe_no_vad_skips_speech_spans(tmp_path: Path):
     with patch("ksub.transcribe.collect_speech_spans") as collect:
         with patch("ksub.transcribe.check_prerequisites", return_value="mlx"):
             with patch("ksub.transcribe._transcribe_mlx", return_value=words) as mlx:
-                transcribe.run_transcribe(tmp_path, force=True, vad=False)
+                transcribe.run_transcribe(tmp_path, force=True, vad=False, asr="local")
 
     collect.assert_not_called()
     mlx.assert_called_once_with(wav, clip_timestamps=None)
@@ -135,7 +135,7 @@ def test_run_transcribe_empty_vad_falls_back_to_full_audio(tmp_path: Path, capsy
     with patch("ksub.transcribe.collect_speech_spans", return_value=[]):
         with patch("ksub.transcribe.check_prerequisites", return_value="mlx"):
             with patch("ksub.transcribe._transcribe_mlx", return_value=words) as mlx:
-                transcribe.run_transcribe(tmp_path, force=True, vad=True)
+                transcribe.run_transcribe(tmp_path, force=True, vad=True, asr="local")
 
     mlx.assert_called_once_with(wav, clip_timestamps=None)
     assert "VAD found no speech" in capsys.readouterr().err
@@ -150,7 +150,7 @@ def test_run_transcribe_passes_spans_to_whisper_cpp(tmp_path: Path):
     with patch("ksub.transcribe.collect_speech_spans", return_value=spans):
         with patch("ksub.transcribe.check_prerequisites", return_value="whisper_cpp"):
             with patch("ksub.transcribe._transcribe_whisper_cpp", return_value=words) as cpp:
-                transcribe.run_transcribe(tmp_path, force=True, vad=True)
+                transcribe.run_transcribe(tmp_path, force=True, vad=True, asr="local")
 
     cpp.assert_called_once_with(wav, tmp_path, speech_spans=spans)
 
@@ -164,7 +164,7 @@ def test_run_transcribe_missing_vad_deps_falls_back(tmp_path: Path, capsys):
         with patch("ksub.transcribe.collect_speech_spans") as collect:
             with patch("ksub.transcribe.check_prerequisites", return_value="whisper_cpp"):
                 with patch("ksub.transcribe._transcribe_whisper_cpp", return_value=words) as cpp:
-                    transcribe.run_transcribe(tmp_path, force=True, vad=True)
+                    transcribe.run_transcribe(tmp_path, force=True, vad=True, asr="local")
 
     collect.assert_not_called()
     cpp.assert_called_once_with(wav, tmp_path, speech_spans=None)
@@ -178,6 +178,6 @@ def test_run_transcribe_checks_engine_before_vad(tmp_path: Path):
     with patch("ksub.transcribe.collect_speech_spans") as collect:
         with patch("ksub.transcribe.check_prerequisites", side_effect=SystemExit(1)):
             with pytest.raises(SystemExit):
-                transcribe.run_transcribe(tmp_path, force=True, vad=True)
+                transcribe.run_transcribe(tmp_path, force=True, vad=True, asr="local")
 
     collect.assert_not_called()

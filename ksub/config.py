@@ -17,6 +17,20 @@ GEMINI_RATE_OUTPUT = 2.50  # USD/1M output tokens (estimate only)
 OLLAMA_MODEL = "qwen2.5:7b"
 OLLAMA_BASE_URL = "http://localhost:11434"
 
+# yt-dlp reads YouTube cookies from this browser (helps with age/region gates and
+# bot checks). Override with KSUB_COOKIES_BROWSER; "none" disables cookies. If the
+# cookies can't be read, ksub retries the download without them.
+YTDLP_COOKIES_BROWSER = "chrome"
+
+# Cloud ASR (--asr gemini): dedicated transcription model via the Interactions API
+GEMINI_ASR_MODEL = "gemini-3.5-transcribe"
+GEMINI_ASR_LANGUAGE = "ko-KR"
+# The model silently truncates timestamped audio past 30 min (still reports
+# "completed"), so chunks stay well under that.
+GEMINI_ASR_MAX_CHUNK_SECONDS = 25 * 60
+GEMINI_ASR_RATE_INPUT = 2.00  # USD/1M audio input tokens (estimate only)
+GEMINI_ASR_RATE_OUTPUT = 12.00  # USD/1M output tokens (estimate only)
+
 # whisper.cpp fallback model
 WHISPER_CPP_MODEL = "~/.cache/whisper/ggml-large-v3.bin"
 

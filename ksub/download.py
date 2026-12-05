@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+from ksub import config
 from ksub.fs import extract_audio, file_nonempty
 from ksub.paths import audio_wav_path, source_video_path
 
@@ -26,22 +28,60 @@ def check_prerequisites() -> None:
             raise SystemExit(1)
 
 
-def fetch_title(url: str) -> str:
-    """Fetch video title via yt-dlp."""
+def cookies_browser() -> str | None:
+    """Browser to read YouTube cookies from; None disables cookies."""
+    value = os.environ.get("KSUB_COOKIES_BROWSER", config.YTDLP_COOKIES_BROWSER).strip()
+    if value.lower() in ("", "none", "off"):
+        return None
+    return value
+
+
+_cookies_failed = False
+
+
+# yt-dlp errors raised while *loading* browser cookies (not "sign in" prompts,
+# which also mention cookies but won't be fixed by dropping them).
+_COOKIE_LOAD_ERRORS = (
+    "cookies database",
+    "operation not permitted",
+    "failed to decrypt",
+    "could not copy",
+    "unsupported browser",
+)
+
+
+def _looks_like_cookie_failure(stderr: str) -> bool:
+    text = stderr.lower()
+    return any(marker in text for marker in _COOKIE_LOAD_ERRORS)
+
+
+def run_ytdlp(args: list[str]) -> subprocess.CompletedProcess:
+    """Run yt-dlp with browser cookies, retrying without them if cookies can't be read."""
+    global _cookies_failed
+    base = ["yt-dlp", "--remote-components", "ejs:github", *args]
+    browser = None if _cookies_failed else cookies_browser()
+    if browser is None:
+        return subprocess.run(base, capture_output=True, text=True)
+
     result = subprocess.run(
-        [
-            "yt-dlp",
-            "--cookies-from-browser",
-            "chrome",
-            "--remote-components",
-            "ejs:github",
-            "--print",
-            "title",
-            url,
-        ],
+        [*base, "--cookies-from-browser", browser],
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0 and _looks_like_cookie_failure(result.stderr):
+        _cookies_failed = True
+        print(
+            f"warning: couldn't read {browser} cookies; retrying without them "
+            "(set KSUB_COOKIES_BROWSER=firefox/safari/none to change)",
+            file=sys.stderr,
+        )
+        return subprocess.run(base, capture_output=True, text=True)
+    return result
+
+
+def fetch_title(url: str) -> str:
+    """Fetch video title via yt-dlp."""
+    result = run_ytdlp(["--print", "title", url])
     if result.returncode != 0:
         print(f"error: failed to fetch title: {result.stderr}", file=sys.stderr)
         raise SystemExit(1)
@@ -67,11 +107,6 @@ def sanitize_title(title: str, url: str | None = None) -> str:
 def download_video(url: str, mkv_path: Path) -> None:
     """Download video with two-format fallback."""
     primary = [
-        "yt-dlp",
-        "--cookies-from-browser",
-        "chrome",
-        "--remote-components",
-        "ejs:github",
         "-f",
         "bestvideo+bestaudio/best",
         "--merge-output-format",
@@ -80,16 +115,11 @@ def download_video(url: str, mkv_path: Path) -> None:
         str(mkv_path),
         url,
     ]
-    result = subprocess.run(primary, capture_output=True, text=True)
+    result = run_ytdlp(primary)
     if result.returncode == 0:
         return
 
     fallback = [
-        "yt-dlp",
-        "--cookies-from-browser",
-        "chrome",
-        "--remote-components",
-        "ejs:github",
         "-f",
         "best",
         "--merge-output-format",
@@ -98,7 +128,7 @@ def download_video(url: str, mkv_path: Path) -> None:
         str(mkv_path),
         url,
     ]
-    result = subprocess.run(fallback, capture_output=True, text=True)
+    result = run_ytdlp(fallback)
     if result.returncode != 0:
         print(result.stderr, file=sys.stderr)
         print(

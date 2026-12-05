@@ -29,7 +29,7 @@ YouTube URL  (or local source.mkv)
 ### Stage 1: Download
 
 - Fetches the video title and creates a workdir: `<out>/<sanitized_title>/`
-- Downloads video as `source.mkv` via `yt-dlp`
+- Downloads video as `source.mkv` via `yt-dlp`, using your Chrome cookies (helps with bot checks and age gates). If the cookies can't be read, ksub warns and retries without them. Set `KSUB_COOKIES_BROWSER=firefox` (or `safari`, `brave`, …) to use another browser, or `none` to skip cookies
 - Extracts mono 16 kHz `audio.wav` for speech recognition
 
 **Tools:** `yt-dlp`, `ffmpeg`
@@ -39,8 +39,8 @@ YouTube URL  (or local source.mkv)
 - Runs **Silero VAD** first so applause, BGM, and silence never reach the decoder (pass `--no-vad` to skip)
 - Runs Korean speech recognition with **word-level timestamps**
 - Writes `words.json` (flat list of `{word, start, end}`)
-- Uses **mlx-whisper** on Apple Silicon (downloads ~3 GB model on first run)
-- Falls back to **whisper.cpp** if mlx-whisper is unavailable
+- By default sends the speech to Google's **gemini-3.5-transcribe** model (needs `GEMINI_API_KEY`; roughly $0.30 per hour of speech, and ksub prints an estimate after the stage). Audio is uploaded in chunks of at most 25 minutes because the model silently cuts timestamped audio off at 30 minutes
+- `--asr local` runs **mlx-whisper** on Apple Silicon instead (downloads a ~3 GB model on first run), falling back to **whisper.cpp** if mlx-whisper is unavailable
 
 ### Stage 3: Segment
 
@@ -78,7 +78,7 @@ Install external tools via Homebrew:
 brew install yt-dlp ffmpeg
 ```
 
-Optional fallback ASR (if mlx-whisper is unavailable):
+Optional `--asr local` fallback if mlx-whisper is unavailable:
 
 ```bash
 brew install whisper-cpp
@@ -91,15 +91,15 @@ export WHISPER_CPP_MODEL=~/.cache/whisper/ggml-large-v3.bin
 ## Install
 
 ```bash
-pip install -e ".[gemini,mlx]"
+pip install -e ".[gemini,vad]"
 ```
 
-`[mlx]` also pulls `numpy` and `onnxruntime` for Silero VAD. With whisper.cpp, add `[vad]` to get them; without them ksub warns and transcribes the full audio. Pass `--no-vad` to skip VAD entirely.
+`[vad]` pulls `numpy` and `onnxruntime` for Silero VAD; without them ksub warns and transcribes the full audio. Pass `--no-vad` to skip VAD entirely.
 
-Gemini translation only:
+To also have local Whisper available via `--asr local` (`[mlx]` includes the VAD deps):
 
 ```bash
-pip install -e ".[gemini]"
+pip install -e ".[gemini,mlx]"
 ```
 
 For development (includes pytest):
@@ -112,7 +112,7 @@ After install, `ksub` is available as a terminal command.
 
 ## Gemini API key
 
-Translation uses the Gemini Flash API. Set your key:
+Transcription (by default) and translation use the Gemini API. Set your key:
 
 ```bash
 export GEMINI_API_KEY="your-key-here"
@@ -253,6 +253,7 @@ Other useful flags:
 | `--keep-source` | Keep `source.mkv` after mux (default: delete to save space) |
 | `--engine-translate gemini\|ollama` | Override translation engine |
 | `--no-vad` | Skip Silero VAD; transcribe the full audio including non-speech |
+| `--asr gemini\|local` | Speech recognition engine: Gemini cloud transcription (default) or local Whisper |
 
 Stages are **idempotent** — if output already exists, the stage is skipped unless `--force` is passed.
 
@@ -287,8 +288,22 @@ Warnings on stderr are **not errors** — the pipeline still completes.
 | `cue(s) exceed reading speed` | Fast dialogue with no gap before the next cue; display time can't be extended further. Spot-check those lines in VLC. |
 | `translated cue(s) exceed reading speed` | Chinese text is longer than Korean and hits the same gap limit. |
 | `long token (N chars): ...` | Whisper merged words without a space. Safe to fix manually in `<basename>.ko.srt`. |
+| `couldn't read chrome cookies; retrying without them` | yt-dlp couldn't open Chrome's cookie store (macOS privacy prompt declined, or Chrome profile missing). The download continues without cookies; set `KSUB_COOKIES_BROWSER` to another browser if YouTube asks you to sign in. |
 
 Variety shows and rapid banter trigger more of these. Hand-edit the flagged cues if any feel too fast on screen.
+
+## Errors and fixes
+
+Every stage skips work whose output already exists, so after fixing the cause just re-run the same command; it resumes at the failed stage (add `--force` to redo a finished one).
+
+| Error | Cause and fix |
+|-------|---------------|
+| `GEMINI_API_KEY is not set` | Export the key (see above), or pass `--asr local` and `--langs ""` to avoid Gemini entirely. |
+| `Gemini ASR chunk N/M failed: ...` | The Gemini transcription request was rejected after retries (transient 429/5xx errors are retried automatically). The line after it names the likely cause: 400/401 bad key, 403 key restrictions or billing, 404 model renamed (update `GEMINI_ASR_MODEL` in `ksub/config.py`), 429 quota. Or pass `--asr local`. |
+| `Gemini returned no word timestamps` | The API answered but without `word_info` annotations, most likely a response-format change. Fix the parser in `adapt_gemini_interaction()` (`ksub/gemini_asr.py`), or use `--asr local` meanwhile. |
+| `no ASR engine available` | Only with `--asr local`: install `pip install -e ".[mlx]"` (or whisper.cpp, see Prerequisites). |
+| `failed to fetch title` / `Download failed` mentioning "Sign in to confirm you're not a bot" | YouTube wants cookies. Let your terminal read Chrome's data (allow the macOS "access data from other apps" prompt, or enable it under System Settings → Privacy & Security → Full Disk Access; allow the Keychain "Chrome Safe Storage" prompt), or set `KSUB_COOKIES_BROWSER` to a browser that is signed in to YouTube. |
+| `failed to download Silero VAD model` | No network to GitHub. Set `KSUB_VAD_MODEL` to a local `silero_vad.onnx`, or pass `--no-vad`. |
 
 ---
 
@@ -307,7 +322,7 @@ VLC for Android and MX Player handle MKV with embedded SRT tracks and show a sub
 | Subtitle a YouTube video | `ksub "<URL>"` |
 | Subtitle a local MP4 | Remux to `source.mkv`, then `ksub --skip-download --workdir <dir>` |
 | Add English instead of Chinese | `ksub "<URL>" --langs en` |
-| Korean only, no API key | `ksub "<URL>" --langs ""` or `--segment-only` |
+| Korean only, no API key | `ksub "<URL>" --langs "" --asr local` |
 | Re-mux after editing SRTs | `ksub --mux-only --workdir <dir>` |
 | Translate an existing Korean SRT | Put `<basename>.ko.srt` or legacy `ko.srt` in the workdir, then `ksub --translate-only --workdir <dir>` |
 | Re-run one stage | Add `--force` to that stage's flag |

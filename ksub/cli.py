@@ -20,6 +20,7 @@ class RunContext:
     force: bool
     engine: str | None
     vad: bool
+    asr: str = "gemini"
 
 
 @dataclass
@@ -64,6 +65,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-vad",
         action="store_true",
         help="Skip Silero VAD; transcribe the full audio including non-speech",
+    )
+    parser.add_argument(
+        "--asr",
+        choices=["local", "gemini"],
+        default="gemini",
+        help="Speech recognition: Gemini cloud transcription (default) or local Whisper",
     )
 
     args = parser.parse_args(argv)
@@ -177,7 +184,9 @@ def _run_download(ctx: RunContext) -> RunResult:
 
 
 def _run_transcribe(ctx: RunContext) -> RunResult:
-    transcribe.run_transcribe(ctx.workdir, force=ctx.force, vad=ctx.vad)
+    transcribe.run_transcribe(
+        ctx.workdir, force=ctx.force, vad=ctx.vad, asr=ctx.asr
+    )
     return RunResult()
 
 
@@ -222,7 +231,9 @@ def _run_full_pipeline(ctx: RunContext) -> RunResult:
         force=ctx.force,
         skip_download=ctx.args.skip_download,
     )
-    transcribe.run_transcribe(ctx.workdir, force=ctx.force, vad=ctx.vad)
+    transcribe.run_transcribe(
+        ctx.workdir, force=ctx.force, vad=ctx.vad, asr=ctx.asr
+    )
     segment.run_segment(ctx.workdir, force=ctx.force)
 
     cost_line = None
@@ -263,6 +274,7 @@ def main(argv: list[str] | None = None) -> None:
         force=args.force,
         engine=args.engine_translate,
         vad=not args.no_vad,
+        asr=args.asr,
     )
 
     stage = _isolated_stage(args)

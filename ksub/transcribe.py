@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ksub import config
 from ksub.fs import extract_audio, file_nonempty
+from ksub.gemini_asr import check_gemini_asr_prerequisites, transcribe_gemini
 from ksub.paths import audio_wav_path, resolve_video_input, words_json_path
 from ksub.types import (
     Word,
@@ -217,7 +218,13 @@ def _resolve_speech_spans(wav_path: Path, *, vad: bool) -> list[tuple[float, flo
     return spans
 
 
-def run_transcribe(workdir: Path, *, force: bool = False, vad: bool = True) -> None:
+def run_transcribe(
+    workdir: Path,
+    *,
+    force: bool = False,
+    vad: bool = True,
+    asr: str = "gemini",
+) -> None:
     """Run the transcribe stage: audio.wav → words.json."""
     words_path = words_json_path(workdir)
     wav_path = audio_wav_path(workdir)
@@ -232,10 +239,21 @@ def run_transcribe(workdir: Path, *, force: bool = False, vad: bool = True) -> N
             print(f"error: expected {wav_path} or a video file in {workdir}", file=sys.stderr)
             raise SystemExit(1)
 
-    engine = check_prerequisites()
+    if asr == "gemini":
+        check_gemini_asr_prerequisites()
+        engine = "gemini"
+    else:
+        engine = check_prerequisites()
     speech_spans = _resolve_speech_spans(wav_path, vad=vad)
 
-    if engine == "mlx":
+    if engine == "gemini":
+        words, usage = transcribe_gemini(wav_path, workdir, speech_spans=speech_spans)
+        print(
+            f"Transcription: {usage.input_tokens:,} input tokens, "
+            f"{usage.output_tokens:,} output tokens → est. ${usage.cost_usd():.2f} "
+            f"({config.GEMINI_ASR_MODEL})"
+        )
+    elif engine == "mlx":
         clip_timestamps = (
             flatten_clip_timestamps(speech_spans) if speech_spans else None
         )

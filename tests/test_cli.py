@@ -90,7 +90,7 @@ def test_skip_download_full_pipeline_uses_workdir_without_url(tmp_path: Path):
         force=False,
         skip_download=True,
     )
-    run_transcribe.assert_called_once_with(resolved_workdir, force=False, vad=True)
+    run_transcribe.assert_called_once_with(resolved_workdir, force=False, vad=True, asr="gemini")
     run_segment.assert_called_once_with(resolved_workdir, force=False)
     run_translate.assert_not_called()
     run_mux.assert_not_called()
@@ -142,7 +142,7 @@ def test_full_pipeline_resolves_url_title_and_runs_stages_in_order(tmp_path: Pat
         force=False,
         skip_download=False,
     )
-    run_transcribe.assert_called_once_with(resolved_workdir, force=False, vad=True)
+    run_transcribe.assert_called_once_with(resolved_workdir, force=False, vad=True, asr="gemini")
     run_segment.assert_called_once_with(resolved_workdir, force=False)
     run_translate.assert_called_once_with(
         resolved_workdir,
@@ -178,4 +178,16 @@ def test_no_vad_passed_to_transcribe(tmp_path: Path):
                 "--no-vad",
             ])
 
-    run_transcribe.assert_called_once_with(resolved_workdir, force=False, vad=False)
+    run_transcribe.assert_called_once_with(resolved_workdir, force=False, vad=False, asr="gemini")
+
+
+def test_asr_local_passed_to_transcribe(tmp_path: Path):
+    workdir = tmp_path / "episode"
+
+    with patch("ksub.cli.transcribe.run_transcribe") as run_transcribe:
+        with patch("ksub.cli._print_summary"):
+            cli.main(["--transcribe-only", "--workdir", str(workdir), "--asr", "local"])
+
+    run_transcribe.assert_called_once_with(
+        workdir.resolve(), force=False, vad=True, asr="local"
+    )
